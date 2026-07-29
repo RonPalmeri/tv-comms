@@ -592,22 +592,6 @@ mod tests {
             .as_str()
             .contains("search_tsv  TSVECTOR GENERATED ALWAYS"));
 
-        let processed_receipt = migrations
-            .iter()
-            .find(|migration| migration.version == 26)
-            .expect("processed-receipt migration 0026");
-        for required in [
-            "CREATE TABLE message_receipt_processed",
-            "PRIMARY KEY (community_id, target_event_id, participant_pubkey)",
-            "CREATE UNIQUE INDEX idx_message_receipt_processed_source",
-            "CREATE INDEX idx_message_receipt_processed_participant",
-        ] {
-            assert!(
-                processed_receipt.sql.as_str().contains(required),
-                "migration 0026 is missing {required}"
-            );
-        }
-
         // The git repo-name registry is an additive migration, never folded into
         // 0001 — folding it would change 0001's checksum and break brownfield
         // startup (sqlx VersionMismatch). It must live in its own version, and
@@ -1271,6 +1255,63 @@ mod tests {
                 "migration parser should see {table}"
             );
             assert!(exists, "migration should create {table}");
+        }
+
+        let receipt_columns: Vec<String> = sqlx::query_scalar(
+            "SELECT column_name FROM information_schema.columns \
+             WHERE table_schema = 'public' AND table_name = 'message_receipt_processed' \
+             ORDER BY ordinal_position",
+        )
+        .fetch_all(&pool)
+        .await
+        .expect("read processed receipt columns");
+        for required in [
+            "community_id",
+            "target_event_id",
+            "target_channel_id",
+            "participant_pubkey",
+            "author_pubkey",
+            "receipt_event_id",
+            "supersedes_event_id",
+        ] {
+            assert!(
+                receipt_columns.iter().any(|column| column == required),
+                "processed receipt table is missing {required}"
+            );
+        }
+
+        let primary_key_columns: Vec<String> = sqlx::query_scalar(
+            "SELECT a.attname \
+             FROM pg_index i \
+             JOIN pg_attribute a ON a.attrelid = i.indrelid \
+                                AND a.attnum = ANY(i.indkey) \
+             WHERE i.indrelid = 'message_receipt_processed'::regclass \
+               AND i.indisprimary \
+             ORDER BY array_position(i.indkey, a.attnum)",
+        )
+        .fetch_all(&pool)
+        .await
+        .expect("read processed receipt primary key");
+        assert_eq!(
+            primary_key_columns,
+            ["community_id", "target_event_id", "participant_pubkey"]
+        );
+
+        let receipt_indexes: Vec<String> = sqlx::query_scalar(
+            "SELECT indexname FROM pg_indexes \
+             WHERE schemaname = 'public' AND tablename = 'message_receipt_processed'",
+        )
+        .fetch_all(&pool)
+        .await
+        .expect("read processed receipt indexes");
+        for required in [
+            "idx_message_receipt_processed_source",
+            "idx_message_receipt_processed_participant",
+        ] {
+            assert!(
+                receipt_indexes.iter().any(|index| index == required),
+                "processed receipt table is missing index {required}"
+            );
         }
 
         let search_expression: String = sqlx::query_scalar(
