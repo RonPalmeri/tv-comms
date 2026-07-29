@@ -741,12 +741,24 @@ fn count_e_tags(event: &Event) -> usize {
         .count()
 }
 
+#[derive(Debug)]
 struct ProcessedReceiptTarget {
     target_event_id: Vec<u8>,
-    target_event_created_at: chrono::DateTime<Utc>,
-    target_channel_id: Option<Uuid>,
+    target_channel_id: Uuid,
     participant_pubkey: Vec<u8>,
     supersedes_event_id: Option<Vec<u8>>,
+}
+
+fn map_processed_receipt_db_error(error: buzz_db::DbError) -> IngestError {
+    match error {
+        buzz_db::DbError::AccessDenied(message) => {
+            IngestError::AuthFailed(format!("restricted: {message}"))
+        }
+        buzz_db::DbError::InvalidData(message) | buzz_db::DbError::NotFound(message) => {
+            IngestError::Rejected(format!("invalid: {message}"))
+        }
+        other => IngestError::Internal(format!("error: database error: {other}")),
+    }
 }
 
 fn is_lower_hex_32(value: &str) -> bool {
@@ -779,11 +791,7 @@ fn exact_single_tag<'a>(event: &'a Event, name: &str) -> Result<Option<&'a str>,
     Ok(values.into_iter().next())
 }
 
-async fn validate_processed_receipt(
-    community_id: CommunityId,
-    event: &Event,
-    state: &AppState,
-) -> Result<ProcessedReceiptTarget, String> {
+fn parse_processed_receipt(event: &Event) -> Result<ProcessedReceiptTarget, String> {
     let target_hex = exact_single_tag(event, "e")?
         .ok_or_else(|| "processed receipt must have exactly one `e` tag (got 0)".to_string())?;
     if !is_lower_hex_32(target_hex) {
@@ -794,7 +802,12 @@ async fn validate_processed_receipt(
     if !is_lower_hex_32(participant_hex) {
         return Err("processed receipt `p` tag must be 64 lowercase hex chars".to_string());
     }
-    let h_tag = exact_single_tag(event, "h")?;
+    let channel_id = exact_single_tag(event, "h")?
+        .ok_or_else(|| "processed receipt must have exactly one `h` tag (got 0)".to_string())
+        .and_then(|value| {
+            Uuid::parse_str(value)
+                .map_err(|_| "processed receipt `h` tag must be a UUID".to_string())
+        })?;
     let supersedes_event_id = match exact_single_tag(event, "supersedes")? {
         Some(value) => {
             if !is_lower_hex_32(value) {
@@ -809,72 +822,13 @@ async fn validate_processed_receipt(
 
     let target_event_id =
         hex::decode(target_hex).map_err(|_| "invalid processed receipt target id".to_string())?;
-    let target_event = state
-        .db
-        .get_event_by_id(community_id, &target_event_id)
-        .await
-        .map_err(|e| format!("db error looking up processed receipt target: {e}"))?
-        .ok_or_else(|| "processed receipt target event not found".to_string())?;
-
-    match (target_event.channel_id, h_tag) {
-        (Some(target_ch), Some(h)) => {
-            let receipt_ch =
-                Uuid::parse_str(h).map_err(|_| "processed receipt `h` tag must be a UUID")?;
-            if receipt_ch != target_ch {
-                return Err("processed receipt `h` tag does not match target channel".to_string());
-            }
-        }
-        (Some(_), None) => {
-            return Err(
-                "processed receipt for channel-scoped target must include matching `h` tag"
-                    .to_string(),
-            );
-        }
-        (None, Some(_)) => {
-            return Err(
-                "processed receipt for global target must not include an `h` tag".to_string(),
-            );
-        }
-        (None, None) => {}
-    }
 
     let participant_pubkey =
         hex::decode(participant_hex).map_err(|_| "invalid participant pubkey".to_string())?;
-    let signer_pubkey = event.pubkey.to_bytes().to_vec();
-    if signer_pubkey != participant_pubkey {
-        let signer_owns_participant = state
-            .db
-            .is_agent_owner(community_id, &participant_pubkey, &signer_pubkey)
-            .await
-            .map_err(|e| format!("db error checking processed receipt delegation: {e}"))?;
-        if !signer_owns_participant {
-            return Err(
-                "restricted: processed receipt signer must be the participant or participant owner"
-                    .to_string(),
-            );
-        }
-    }
-
-    if let Some(channel_id) = target_event.channel_id {
-        let is_participant = state
-            .is_member_cached(community_id, channel_id, &participant_pubkey)
-            .await
-            .map_err(|e| format!("db error checking processed receipt membership: {e}"))?;
-        if !is_participant {
-            return Err(
-                "restricted: processed receipt participant is not a channel member".to_string(),
-            );
-        }
-    }
-
-    let target_event_created_at =
-        chrono::DateTime::from_timestamp(target_event.event.created_at.as_secs() as i64, 0)
-            .ok_or_else(|| "target event has invalid timestamp".to_string())?;
 
     Ok(ProcessedReceiptTarget {
         target_event_id,
-        target_event_created_at,
-        target_channel_id: target_event.channel_id,
+        target_channel_id: channel_id,
         participant_pubkey,
         supersedes_event_id,
     })
@@ -2212,8 +2166,7 @@ async fn ingest_event_inner(
 
     let processed_receipt_target = if kind_u32 == KIND_MESSAGE_RECEIPT_PROCESSED {
         Some(
-            validate_processed_receipt(tenant.community(), &event, state)
-                .await
+            parse_processed_receipt(&event)
                 .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?,
         )
     } else {
@@ -2576,13 +2529,12 @@ async fn ingest_event_inner(
                 tenant.community(),
                 &event,
                 &target.target_event_id,
-                target.target_event_created_at,
                 target.target_channel_id,
                 &target.participant_pubkey,
                 target.supersedes_event_id.as_deref(),
             )
             .await
-            .map_err(|e| IngestError::Internal(format!("error: database error: {e}")))?
+            .map_err(map_processed_receipt_db_error)?
         {
             buzz_db::event::ProcessedReceiptInsertOutcome::Duplicate => {
                 return Ok(IngestResult {
@@ -2745,7 +2697,7 @@ mod tests {
         KIND_MANAGED_AGENT, KIND_PERSONA, KIND_PRESENCE_UPDATE, KIND_STREAM_MESSAGE,
         KIND_STREAM_MESSAGE_DIFF, KIND_TEAM, KIND_USER_STATUS,
     };
-    use nostr::{EventBuilder, Kind};
+    use nostr::{EventBuilder, Kind, Tag};
 
     /// A banned relay admin must be refused with the same wire prefix and
     /// transport status as every other durable-restriction refusal:
@@ -2915,6 +2867,102 @@ mod tests {
     #[test]
     fn reactions_do_not_require_h_tag() {
         assert!(!requires_h_channel_scope(KIND_REACTION));
+    }
+
+    fn processed_receipt(tags: Vec<Tag>) -> Event {
+        EventBuilder::new(Kind::Custom(KIND_MESSAGE_RECEIPT_PROCESSED as u16), "")
+            .tags(tags)
+            .sign_with_keys(&nostr::Keys::generate())
+            .expect("sign processed receipt")
+    }
+
+    #[test]
+    fn processed_receipt_parser_accepts_exact_channel_envelope() {
+        let target = "11".repeat(32);
+        let participant = "22".repeat(32);
+        let channel = Uuid::new_v4();
+        let event = processed_receipt(vec![
+            Tag::parse(["e", target.as_str()]).unwrap(),
+            Tag::parse(["p", participant.as_str()]).unwrap(),
+            Tag::parse(["h", channel.to_string().as_str()]).unwrap(),
+        ]);
+
+        let parsed = parse_processed_receipt(&event).expect("valid receipt");
+        assert_eq!(parsed.target_event_id, hex::decode(target).unwrap());
+        assert_eq!(parsed.participant_pubkey, hex::decode(participant).unwrap());
+        assert_eq!(parsed.target_channel_id, channel);
+        assert!(parsed.supersedes_event_id.is_none());
+    }
+
+    #[test]
+    fn processed_receipt_parser_rejects_missing_duplicate_and_malformed_tags() {
+        let target = "11".repeat(32);
+        let participant = "22".repeat(32);
+        let channel = Uuid::new_v4().to_string();
+        let valid = || {
+            vec![
+                Tag::parse(["e", target.as_str()]).unwrap(),
+                Tag::parse(["p", participant.as_str()]).unwrap(),
+                Tag::parse(["h", channel.as_str()]).unwrap(),
+            ]
+        };
+
+        let mut missing_e = valid();
+        missing_e.remove(0);
+        assert!(parse_processed_receipt(&processed_receipt(missing_e))
+            .unwrap_err()
+            .contains("exactly one `e`"));
+
+        let mut duplicate_p = valid();
+        duplicate_p.push(Tag::parse(["p", participant.as_str()]).unwrap());
+        assert!(parse_processed_receipt(&processed_receipt(duplicate_p))
+            .unwrap_err()
+            .contains("exactly one `p`"));
+
+        let mut uppercase_e = valid();
+        uppercase_e[0] = Tag::parse(["e", "AA".repeat(32).as_str()]).unwrap();
+        assert!(parse_processed_receipt(&processed_receipt(uppercase_e))
+            .unwrap_err()
+            .contains("lowercase hex"));
+
+        let mut malformed_h = valid();
+        malformed_h[2] = Tag::parse(["h", "not-a-uuid"]).unwrap();
+        assert!(parse_processed_receipt(&processed_receipt(malformed_h))
+            .unwrap_err()
+            .contains("must be a UUID"));
+
+        let mut extra_e_element = valid();
+        extra_e_element[0] = Tag::parse(["e", target.as_str(), "relay-hint"]).unwrap();
+        assert!(parse_processed_receipt(&processed_receipt(extra_e_element))
+            .unwrap_err()
+            .contains("exactly two elements"));
+
+        let mut duplicate_supersedes = valid();
+        duplicate_supersedes.extend([
+            Tag::parse(["supersedes", "33".repeat(32).as_str()]).unwrap(),
+            Tag::parse(["supersedes", "44".repeat(32).as_str()]).unwrap(),
+        ]);
+        assert!(
+            parse_processed_receipt(&processed_receipt(duplicate_supersedes))
+                .unwrap_err()
+                .contains("exactly one `supersedes`")
+        );
+    }
+
+    #[test]
+    fn processed_receipt_db_errors_fail_closed_with_stable_wire_classes() {
+        assert!(matches!(
+            map_processed_receipt_db_error(buzz_db::DbError::AccessDenied("not a member".into())),
+            IngestError::AuthFailed(message) if message == "restricted: not a member"
+        ));
+        assert!(matches!(
+            map_processed_receipt_db_error(buzz_db::DbError::NotFound("target".into())),
+            IngestError::Rejected(message) if message == "invalid: target"
+        ));
+        assert!(matches!(
+            map_processed_receipt_db_error(buzz_db::DbError::InvalidData("wrong channel".into())),
+            IngestError::Rejected(message) if message == "invalid: wrong channel"
+        ));
     }
 
     #[test]

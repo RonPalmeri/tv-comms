@@ -1254,17 +1254,111 @@ pub async fn insert_processed_receipt_event(
     community_id: CommunityId,
     receipt_event: &Event,
     target_event_id: &[u8],
-    target_event_created_at: DateTime<Utc>,
-    target_channel_id: Option<Uuid>,
+    target_channel_id: Uuid,
     participant_pubkey: &[u8],
     supersedes_event_id: Option<&[u8]>,
 ) -> Result<ProcessedReceiptInsertOutcome> {
     let mut tx = pool.begin().await?;
+
+    // Membership mutations use this same per-channel advisory lock. Taking it
+    // before any authorization read makes the target/member check and receipt
+    // write one concurrency boundary.
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!(
+            "buzz_channel_membership:{}:{}",
+            community_id.as_uuid(),
+            target_channel_id
+        ))
+        .execute(&mut *tx)
+        .await?;
+
+    let target_row = sqlx::query(
+        "SELECT created_at, channel_id FROM events \
+         WHERE community_id = $1 AND id = $2 AND deleted_at IS NULL \
+         ORDER BY created_at DESC LIMIT 1 FOR SHARE",
+    )
+    .bind(community_id.as_uuid())
+    .bind(target_event_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| DbError::NotFound("processed receipt target event".to_string()))?;
+    let target_event_created_at: DateTime<Utc> = target_row.try_get("created_at")?;
+    let stored_channel_id: Option<Uuid> = target_row.try_get("channel_id")?;
+    if stored_channel_id != Some(target_channel_id) {
+        return Err(DbError::InvalidData(
+            "processed receipt h tag does not match a channel-scoped target".to_string(),
+        ));
+    }
+
+    let signer_pubkey = receipt_event.pubkey.to_bytes();
+    if signer_pubkey.as_slice() != participant_pubkey {
+        let owner: Option<Vec<u8>> = sqlx::query_scalar(
+            "SELECT agent_owner_pubkey FROM users \
+             WHERE community_id = $1 AND pubkey = $2 AND deactivated_at IS NULL \
+             FOR SHARE",
+        )
+        .bind(community_id.as_uuid())
+        .bind(participant_pubkey)
+        .fetch_optional(&mut *tx)
+        .await?
+        .flatten();
+        if owner.as_deref() != Some(signer_pubkey.as_slice()) {
+            return Err(DbError::AccessDenied(
+                "processed receipt signer must be the participant or its active owner".to_string(),
+            ));
+        }
+    }
+
+    let participant_is_member: bool = sqlx::query_scalar(
+        "SELECT EXISTS( \
+             SELECT 1 FROM channel_members cm \
+             JOIN channels c ON cm.community_id = c.community_id AND cm.channel_id = c.id \
+             WHERE cm.community_id = $1 AND cm.channel_id = $2 AND cm.pubkey = $3 \
+               AND cm.removed_at IS NULL AND c.deleted_at IS NULL \
+         )",
+    )
+    .bind(community_id.as_uuid())
+    .bind(target_channel_id)
+    .bind(participant_pubkey)
+    .fetch_one(&mut *tx)
+    .await?;
+    if !participant_is_member {
+        return Err(DbError::AccessDenied(
+            "processed receipt participant is not an active channel member".to_string(),
+        ));
+    }
+
+    if let Some(supersedes) = supersedes_event_id {
+        if supersedes == receipt_event.id.as_bytes() {
+            return Err(DbError::InvalidData(
+                "processed receipt cannot supersede itself".to_string(),
+            ));
+        }
+        let supersedes_current: bool = sqlx::query_scalar(
+            "SELECT EXISTS( \
+                 SELECT 1 FROM message_receipt_processed \
+                 WHERE community_id = $1 AND target_event_id = $2 \
+                   AND participant_pubkey = $3 AND receipt_event_id = $4 \
+             )",
+        )
+        .bind(community_id.as_uuid())
+        .bind(target_event_id)
+        .bind(participant_pubkey)
+        .bind(supersedes)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !supersedes_current {
+            return Err(DbError::InvalidData(
+                "processed receipt supersedes tag must reference the current receipt".to_string(),
+            ));
+        }
+    }
+
     let (stored_event, was_inserted) = insert_event_with_thread_metadata_tx(
         &mut tx,
         community_id,
         receipt_event,
-        target_channel_id,
+        Some(target_channel_id),
         None,
     )
     .await?;
@@ -1304,7 +1398,7 @@ pub async fn insert_processed_receipt_event(
     .bind(community_id.as_uuid())
     .bind(target_event_created_at)
     .bind(target_event_id)
-    .bind(target_channel_id)
+    .bind(Some(target_channel_id))
     .bind(participant_pubkey)
     .bind(author_pubkey.as_slice())
     .bind(receipt_created_at)
@@ -1960,6 +2054,353 @@ mod tests {
             ])
             .sign_with_keys(keys)
             .expect("sign reaction event")
+    }
+
+    async fn add_receipt_participant(
+        pool: &PgPool,
+        community: CommunityId,
+        channel_id: Uuid,
+        participant: &Keys,
+        owner: Option<&Keys>,
+    ) {
+        if let Some(owner) = owner {
+            sqlx::query("INSERT INTO users (community_id, pubkey) VALUES ($1, $2)")
+                .bind(community.as_uuid())
+                .bind(owner.public_key().to_bytes().as_slice())
+                .execute(pool)
+                .await
+                .expect("insert owner");
+        }
+        sqlx::query(
+            "INSERT INTO users (community_id, pubkey, agent_owner_pubkey) VALUES ($1, $2, $3)",
+        )
+        .bind(community.as_uuid())
+        .bind(participant.public_key().to_bytes().as_slice())
+        .bind(owner.map(|keys| keys.public_key().to_bytes().to_vec()))
+        .execute(pool)
+        .await
+        .expect("insert participant");
+        sqlx::query(
+            "INSERT INTO channel_members (community_id, channel_id, pubkey) VALUES ($1, $2, $3)",
+        )
+        .bind(community.as_uuid())
+        .bind(channel_id)
+        .bind(participant.public_key().to_bytes().as_slice())
+        .execute(pool)
+        .await
+        .expect("insert participant membership");
+    }
+
+    fn make_processed_receipt(
+        signer: &Keys,
+        target: &Event,
+        channel_id: Uuid,
+        participant: &Keys,
+        created_at: u64,
+        supersedes: Option<&Event>,
+    ) -> Event {
+        let mut tags = vec![
+            Tag::parse(["e", target.id.to_hex().as_str()]).expect("target tag"),
+            Tag::parse(["h", channel_id.to_string().as_str()]).expect("channel tag"),
+            Tag::parse(["p", participant.public_key().to_hex().as_str()]).expect("participant tag"),
+        ];
+        if let Some(previous) = supersedes {
+            tags.push(
+                Tag::parse(["supersedes", previous.id.to_hex().as_str()]).expect("supersedes tag"),
+            );
+        }
+        EventBuilder::new(
+            Kind::Custom(buzz_core::kind::KIND_MESSAGE_RECEIPT_PROCESSED as u16),
+            "",
+        )
+        .tags(tags)
+        .custom_created_at(nostr::Timestamp::from(created_at))
+        .sign_with_keys(signer)
+        .expect("sign processed receipt")
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn processed_receipt_atomic_path_accepts_member_and_dedupes() {
+        let pool = setup_pool().await;
+        let community = CommunityId::from_uuid(make_test_community(&pool).await);
+        let channel = make_test_channel(&pool, *community.as_uuid(), None).await;
+        let participant = Keys::generate();
+        add_receipt_participant(&pool, community, channel, &participant, None).await;
+
+        let target = make_text_event("receipt target");
+        insert_event(&pool, community, &target, Some(channel))
+            .await
+            .expect("insert target");
+        let receipt = make_processed_receipt(
+            &participant,
+            &target,
+            channel,
+            &participant,
+            1_800_000_001,
+            None,
+        );
+
+        let inserted = insert_processed_receipt_event(
+            &pool,
+            community,
+            &receipt,
+            target.id.as_bytes(),
+            channel,
+            participant.public_key().to_bytes().as_slice(),
+            None,
+        )
+        .await
+        .expect("insert valid receipt");
+        assert!(matches!(
+            inserted,
+            ProcessedReceiptInsertOutcome::Inserted {
+                projected: true,
+                ..
+            }
+        ));
+
+        let duplicate = insert_processed_receipt_event(
+            &pool,
+            community,
+            &receipt,
+            target.id.as_bytes(),
+            channel,
+            participant.public_key().to_bytes().as_slice(),
+            None,
+        )
+        .await
+        .expect("dedupe receipt");
+        assert!(matches!(
+            duplicate,
+            ProcessedReceiptInsertOutcome::Duplicate
+        ));
+
+        let raw_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM events WHERE community_id = $1 AND id = $2")
+                .bind(community.as_uuid())
+                .bind(receipt.id.as_bytes())
+                .fetch_one(&pool)
+                .await
+                .expect("count receipt event");
+        let projection_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM message_receipt_processed \
+             WHERE community_id = $1 AND target_event_id = $2 AND participant_pubkey = $3",
+        )
+        .bind(community.as_uuid())
+        .bind(target.id.as_bytes())
+        .bind(participant.public_key().to_bytes().as_slice())
+        .fetch_one(&pool)
+        .await
+        .expect("count receipt projection");
+        assert_eq!((raw_count, projection_count), (1, 1));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn processed_receipt_concurrent_duplicate_converges_once() {
+        let pool = setup_pool().await;
+        let community = CommunityId::from_uuid(make_test_community(&pool).await);
+        let channel = make_test_channel(&pool, *community.as_uuid(), None).await;
+        let participant = Keys::generate();
+        add_receipt_participant(&pool, community, channel, &participant, None).await;
+        let target = make_text_event("concurrent receipt target");
+        insert_event(&pool, community, &target, Some(channel))
+            .await
+            .expect("insert target");
+        let receipt = make_processed_receipt(
+            &participant,
+            &target,
+            channel,
+            &participant,
+            1_800_000_006,
+            None,
+        );
+        let participant_pubkey = participant.public_key().to_bytes().to_vec();
+
+        let first = {
+            let pool = pool.clone();
+            let target = target.clone();
+            let receipt = receipt.clone();
+            let participant_pubkey = participant_pubkey.clone();
+            async move {
+                insert_processed_receipt_event(
+                    &pool,
+                    community,
+                    &receipt,
+                    target.id.as_bytes(),
+                    channel,
+                    &participant_pubkey,
+                    None,
+                )
+                .await
+            }
+        };
+        let second = {
+            let pool = pool.clone();
+            let target = target.clone();
+            let receipt = receipt.clone();
+            let participant_pubkey = participant_pubkey.clone();
+            async move {
+                insert_processed_receipt_event(
+                    &pool,
+                    community,
+                    &receipt,
+                    target.id.as_bytes(),
+                    channel,
+                    &participant_pubkey,
+                    None,
+                )
+                .await
+            }
+        };
+        let (first, second) = tokio::join!(first, second);
+        let outcomes = [first.expect("first insert"), second.expect("second insert")];
+        assert_eq!(
+            outcomes
+                .iter()
+                .filter(|outcome| matches!(outcome, ProcessedReceiptInsertOutcome::Duplicate))
+                .count(),
+            1
+        );
+        assert_eq!(
+            outcomes
+                .iter()
+                .filter(|outcome| matches!(outcome, ProcessedReceiptInsertOutcome::Inserted { .. }))
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn processed_receipt_atomic_path_rejects_forgery_and_rolls_back_raw_event() {
+        let pool = setup_pool().await;
+        let community = CommunityId::from_uuid(make_test_community(&pool).await);
+        let channel = make_test_channel(&pool, *community.as_uuid(), None).await;
+        let participant = Keys::generate();
+        let attacker = Keys::generate();
+        add_receipt_participant(&pool, community, channel, &participant, None).await;
+
+        let target = make_text_event("receipt target");
+        insert_event(&pool, community, &target, Some(channel))
+            .await
+            .expect("insert target");
+        let forged = make_processed_receipt(
+            &attacker,
+            &target,
+            channel,
+            &participant,
+            1_800_000_002,
+            None,
+        );
+
+        let error = insert_processed_receipt_event(
+            &pool,
+            community,
+            &forged,
+            target.id.as_bytes(),
+            channel,
+            participant.public_key().to_bytes().as_slice(),
+            None,
+        )
+        .await
+        .expect_err("forged participant receipt must fail");
+        assert!(matches!(error, DbError::AccessDenied(_)));
+
+        let raw_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM events WHERE community_id = $1 AND id = $2")
+                .bind(community.as_uuid())
+                .bind(forged.id.as_bytes())
+                .fetch_one(&pool)
+                .await
+                .expect("count forged raw event");
+        assert_eq!(
+            raw_count, 0,
+            "rejected receipt must not persist a raw event"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn processed_receipt_supersedes_only_current_same_participant_receipt() {
+        let pool = setup_pool().await;
+        let community = CommunityId::from_uuid(make_test_community(&pool).await);
+        let channel = make_test_channel(&pool, *community.as_uuid(), None).await;
+        let participant = Keys::generate();
+        add_receipt_participant(&pool, community, channel, &participant, None).await;
+        let target = make_text_event("receipt target");
+        insert_event(&pool, community, &target, Some(channel))
+            .await
+            .expect("insert target");
+
+        let first = make_processed_receipt(
+            &participant,
+            &target,
+            channel,
+            &participant,
+            1_800_000_003,
+            None,
+        );
+        insert_processed_receipt_event(
+            &pool,
+            community,
+            &first,
+            target.id.as_bytes(),
+            channel,
+            participant.public_key().to_bytes().as_slice(),
+            None,
+        )
+        .await
+        .expect("insert first receipt");
+
+        let second = make_processed_receipt(
+            &participant,
+            &target,
+            channel,
+            &participant,
+            1_800_000_004,
+            Some(&first),
+        );
+        let updated = insert_processed_receipt_event(
+            &pool,
+            community,
+            &second,
+            target.id.as_bytes(),
+            channel,
+            participant.public_key().to_bytes().as_slice(),
+            Some(first.id.as_bytes()),
+        )
+        .await
+        .expect("supersede current receipt");
+        assert!(matches!(
+            updated,
+            ProcessedReceiptInsertOutcome::Inserted {
+                projected: true,
+                ..
+            }
+        ));
+
+        let stale = make_processed_receipt(
+            &participant,
+            &target,
+            channel,
+            &participant,
+            1_800_000_005,
+            Some(&first),
+        );
+        let error = insert_processed_receipt_event(
+            &pool,
+            community,
+            &stale,
+            target.id.as_bytes(),
+            channel,
+            participant.public_key().to_bytes().as_slice(),
+            Some(first.id.as_bytes()),
+        )
+        .await
+        .expect_err("stale supersedes reference must fail");
+        assert!(matches!(error, DbError::InvalidData(_)));
     }
 
     #[tokio::test]

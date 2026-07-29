@@ -560,8 +560,15 @@ mod tests {
         let mut migrations: Vec<_> = MIGRATOR.iter().collect();
         migrations.sort_by_key(|migration| migration.version);
 
-        assert_eq!(migrations.len(), 26);
         assert_eq!(migrations[0].version, 1);
+        assert_eq!(
+            migrations
+                .iter()
+                .map(|migration| migration.version)
+                .collect::<Vec<_>>(),
+            (1..=migrations.last().expect("at least one migration").version).collect::<Vec<_>>(),
+            "embedded migration versions must be contiguous"
+        );
         assert_eq!(&*migrations[0].description, "initial schema");
         assert!(migrations[0]
             .sql
@@ -584,6 +591,22 @@ mod tests {
             .sql
             .as_str()
             .contains("search_tsv  TSVECTOR GENERATED ALWAYS"));
+
+        let processed_receipt = migrations
+            .iter()
+            .find(|migration| migration.version == 26)
+            .expect("processed-receipt migration 0026");
+        for required in [
+            "CREATE TABLE message_receipt_processed",
+            "PRIMARY KEY (community_id, target_event_id, participant_pubkey)",
+            "CREATE UNIQUE INDEX idx_message_receipt_processed_source",
+            "CREATE INDEX idx_message_receipt_processed_participant",
+        ] {
+            assert!(
+                processed_receipt.sql.as_str().contains(required),
+                "migration 0026 is missing {required}"
+            );
+        }
 
         // The git repo-name registry is an additive migration, never folded into
         // 0001 — folding it would change 0001's checksum and break brownfield
@@ -1234,6 +1257,7 @@ mod tests {
             "channels",
             "scheduled_workflow_fires",
             "audit_log",
+            "message_receipt_processed",
         ] {
             let exists = sqlx::query_scalar::<_, bool>(
                 "SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = 'public' AND table_name = $1)",
