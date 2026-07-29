@@ -1147,6 +1147,29 @@ impl Db {
         event::get_event_by_id(&self.pool, community_id, id_bytes).await
     }
 
+    /// Atomically persist a kind:9045 processed receipt and update its projection.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn insert_processed_receipt_event(
+        &self,
+        community_id: CommunityId,
+        receipt_event: &nostr::Event,
+        target_event_id: &[u8],
+        target_channel_id: Uuid,
+        participant_pubkey: &[u8],
+        supersedes_event_id: Option<&[u8]>,
+    ) -> Result<event::ProcessedReceiptInsertOutcome> {
+        event::insert_processed_receipt_event(
+            &self.pool,
+            community_id,
+            receipt_event,
+            target_event_id,
+            target_channel_id,
+            participant_pubkey,
+            supersedes_event_id,
+        )
+        .await
+    }
+
     /// Fetches a single event by its raw ID bytes, **including soft-deleted rows**.
     pub async fn get_event_by_id_including_deleted(
         &self,

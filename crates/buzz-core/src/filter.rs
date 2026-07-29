@@ -14,7 +14,8 @@ pub fn filters_match(filters: &[Filter], event: &StoredEvent) -> bool {
 /// Result-level read authorization for relay-signed events whose content is
 /// private to a single viewer. Currently gates `KIND_DM_VISIBILITY` and
 /// `KIND_AGENT_TURN_METRIC`: the reader MUST equal the event's `#p` tag
-/// (owner). Returns `true` for every other kind.
+/// (owner). Returns `true` for every other kind, including channel-scoped
+/// processed receipts whose visibility is enforced by channel membership.
 ///
 /// This guards every delivery surface — WS historical pull (`req.rs`), HTTP
 /// bridge (`bridge.rs`), and live fan-out (`event.rs`) — so a query that
@@ -263,6 +264,25 @@ mod tests {
             .sign_with_keys(&relay)
             .expect("sign");
         assert!(reader_authorized_for_event(&note, other));
+    }
+
+    #[test]
+    fn processed_receipts_are_not_client_tag_result_gated() {
+        let participant = Keys::generate();
+        let other_channel_member =
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let receipt = EventBuilder::new(
+            Kind::Custom(crate::kind::KIND_MESSAGE_RECEIPT_PROCESSED as u16),
+            "",
+        )
+        .tags([Tag::parse(["p", &participant.public_key().to_hex()]).unwrap()])
+        .sign_with_keys(&participant)
+        .expect("sign receipt");
+
+        assert!(
+            reader_authorized_for_event(&receipt, other_channel_member),
+            "channel membership gates receipt visibility outside this result-level helper"
+        );
     }
 
     #[test]
