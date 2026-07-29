@@ -1154,8 +1154,7 @@ impl Db {
         community_id: CommunityId,
         receipt_event: &nostr::Event,
         target_event_id: &[u8],
-        target_event_created_at: DateTime<Utc>,
-        target_channel_id: Option<Uuid>,
+        target_channel_id: Uuid,
         participant_pubkey: &[u8],
         supersedes_event_id: Option<&[u8]>,
     ) -> Result<event::ProcessedReceiptInsertOutcome> {
@@ -1164,7 +1163,6 @@ impl Db {
             community_id,
             receipt_event,
             target_event_id,
-            target_event_created_at,
             target_channel_id,
             participant_pubkey,
             supersedes_event_id,

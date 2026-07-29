@@ -126,11 +126,7 @@ pub const AUTHOR_ONLY_KINDS: &[u32] = &[KIND_EVENT_REMINDER, KIND_PUSH_LEASE];
 ///
 /// Used by `filter_can_match_result_gated_kinds` to force the per-event
 /// fallback path in COUNT rather than the fast SQL `count_events()`.
-pub const RESULT_GATED_KINDS: &[u32] = &[
-    KIND_DM_VISIBILITY,
-    KIND_AGENT_TURN_METRIC,
-    KIND_MESSAGE_RECEIPT_PROCESSED,
-];
+pub const RESULT_GATED_KINDS: &[u32] = &[KIND_DM_VISIBILITY, KIND_AGENT_TURN_METRIC];
 
 /// Kinds whose stored events have `#p`-bound read access — readable only by
 /// subscribers whose pubkey appears in the event's `#p` tag.
@@ -312,7 +308,7 @@ pub const KIND_MODERATION_UNTIMEOUT: u32 = 9043;
 /// delete|kick|ban|timeout|dismiss|escalate — see
 /// `handlers/moderation_commands.rs` for the pinned vocabulary).
 pub const KIND_MODERATION_RESOLVE_REPORT: u32 = 9044;
-/// Buzz message receipt: sender-authenticated delivery processed signal.
+/// Buzz message receipt: participant-authenticated channel processed signal.
 pub const KIND_MESSAGE_RECEIPT_PROCESSED: u32 = 9045;
 /// Buzz message receipt: reserved for rendered/read receipts; rejected in this slice.
 pub const KIND_MESSAGE_RECEIPT_RENDERED: u32 = 9046;
@@ -862,6 +858,10 @@ mod tests {
             assert!(!is_replaceable(kind));
             assert!(!is_parameterized_replaceable(kind));
         }
+        assert!(
+            !RESULT_GATED_KINDS.contains(&KIND_MESSAGE_RECEIPT_PROCESSED),
+            "channel receipts use channel membership, never client-authored p-tag privacy"
+        );
     }
 
     #[test]
