@@ -1328,29 +1328,42 @@ pub async fn insert_processed_receipt_event(
         ));
     }
 
-    if let Some(supersedes) = supersedes_event_id {
-        if supersedes == receipt_event.id.as_bytes() {
+    let current_receipt: Option<Vec<u8>> = sqlx::query_scalar(
+        "SELECT receipt_event_id FROM message_receipt_processed \
+         WHERE community_id = $1 AND target_event_id = $2 AND participant_pubkey = $3",
+    )
+    .bind(community_id.as_uuid())
+    .bind(target_event_id)
+    .bind(participant_pubkey)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    match (current_receipt.as_deref(), supersedes_event_id) {
+        (None, None) => {}
+        (None, Some(_)) => {
             return Err(DbError::InvalidData(
-                "processed receipt cannot supersede itself".to_string(),
+                "initial processed receipt cannot supersede another receipt".to_string(),
             ));
         }
-        let supersedes_current: bool = sqlx::query_scalar(
-            "SELECT EXISTS( \
-                 SELECT 1 FROM message_receipt_processed \
-                 WHERE community_id = $1 AND target_event_id = $2 \
-                   AND participant_pubkey = $3 AND receipt_event_id = $4 \
-             )",
-        )
-        .bind(community_id.as_uuid())
-        .bind(target_event_id)
-        .bind(participant_pubkey)
-        .bind(supersedes)
-        .fetch_one(&mut *tx)
-        .await?;
-        if !supersedes_current {
-            return Err(DbError::InvalidData(
-                "processed receipt supersedes tag must reference the current receipt".to_string(),
-            ));
+        (Some(current), None) => {
+            if current != receipt_event.id.as_bytes() {
+                return Err(DbError::InvalidData(
+                    "replacement processed receipt must supersede the current receipt".to_string(),
+                ));
+            }
+        }
+        (Some(current), Some(supersedes)) => {
+            if supersedes == receipt_event.id.as_bytes() {
+                return Err(DbError::InvalidData(
+                    "processed receipt cannot supersede itself".to_string(),
+                ));
+            }
+            if supersedes != current {
+                return Err(DbError::InvalidData(
+                    "processed receipt supersedes tag must reference the current receipt"
+                        .to_string(),
+                ));
+            }
         }
     }
 
@@ -2353,6 +2366,36 @@ mod tests {
         )
         .await
         .expect("insert first receipt");
+
+        let last_write_wins = make_processed_receipt(
+            &participant,
+            &target,
+            channel,
+            &participant,
+            1_800_000_004,
+            None,
+        );
+        let error = insert_processed_receipt_event(
+            &pool,
+            community,
+            &last_write_wins,
+            target.id.as_bytes(),
+            channel,
+            participant.public_key().to_bytes().as_slice(),
+            None,
+        )
+        .await
+        .expect_err("replacement without current supersedes binding must fail");
+        assert!(matches!(error, DbError::InvalidData(_)));
+        let raw_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM events WHERE id = $1")
+            .bind(last_write_wins.id.as_bytes().as_slice())
+            .fetch_one(&pool)
+            .await
+            .expect("count rejected last-write-wins raw event");
+        assert_eq!(
+            raw_count, 0,
+            "rejected replacement must roll back raw event"
+        );
 
         let second = make_processed_receipt(
             &participant,
