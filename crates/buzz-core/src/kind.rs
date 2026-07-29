@@ -126,7 +126,11 @@ pub const AUTHOR_ONLY_KINDS: &[u32] = &[KIND_EVENT_REMINDER, KIND_PUSH_LEASE];
 ///
 /// Used by `filter_can_match_result_gated_kinds` to force the per-event
 /// fallback path in COUNT rather than the fast SQL `count_events()`.
-pub const RESULT_GATED_KINDS: &[u32] = &[KIND_DM_VISIBILITY, KIND_AGENT_TURN_METRIC];
+pub const RESULT_GATED_KINDS: &[u32] = &[
+    KIND_DM_VISIBILITY,
+    KIND_AGENT_TURN_METRIC,
+    KIND_MESSAGE_RECEIPT_PROCESSED,
+];
 
 /// Kinds whose stored events have `#p`-bound read access — readable only by
 /// subscribers whose pubkey appears in the event's `#p` tag.
@@ -308,6 +312,10 @@ pub const KIND_MODERATION_UNTIMEOUT: u32 = 9043;
 /// delete|kick|ban|timeout|dismiss|escalate — see
 /// `handlers/moderation_commands.rs` for the pinned vocabulary).
 pub const KIND_MODERATION_RESOLVE_REPORT: u32 = 9044;
+/// Buzz message receipt: sender-authenticated delivery processed signal.
+pub const KIND_MESSAGE_RECEIPT_PROCESSED: u32 = 9045;
+/// Buzz message receipt: reserved for rendered/read receipts; rejected in this slice.
+pub const KIND_MESSAGE_RECEIPT_RENDERED: u32 = 9046;
 
 /// Returns `true` for community moderation command kinds (9040–9044).
 ///
@@ -602,6 +610,8 @@ pub const ALL_KINDS: &[u32] = &[
     KIND_MODERATION_TIMEOUT,
     KIND_MODERATION_UNTIMEOUT,
     KIND_MODERATION_RESOLVE_REPORT,
+    KIND_MESSAGE_RECEIPT_PROCESSED,
+    KIND_MESSAGE_RECEIPT_RENDERED,
     RELAY_ADMIN_ADD_MEMBER,
     RELAY_ADMIN_REMOVE_MEMBER,
     RELAY_ADMIN_CHANGE_ROLE,
@@ -815,10 +825,19 @@ const _: () = assert!(KIND_AGENT_TURN_METRIC <= u16::MAX as u32);
 // 9040–9044 are direct commands (executed, never stored).
 const _: () = assert!(KIND_REPORT <= u16::MAX as u32);
 const _: () = assert!(KIND_MODERATION_RESOLVE_REPORT <= u16::MAX as u32);
+const _: () = assert!(KIND_MESSAGE_RECEIPT_RENDERED <= u16::MAX as u32);
 const _: () = assert!(!is_ephemeral(KIND_REPORT));
 const _: () = assert!(is_moderation_command_kind(KIND_MODERATION_BAN));
 const _: () = assert!(is_moderation_command_kind(KIND_MODERATION_RESOLVE_REPORT));
 const _: () = assert!(!is_moderation_command_kind(KIND_REPORT));
+const _: () = assert!(!is_ephemeral(KIND_MESSAGE_RECEIPT_PROCESSED));
+const _: () = assert!(!is_replaceable(KIND_MESSAGE_RECEIPT_PROCESSED));
+const _: () = assert!(!is_parameterized_replaceable(
+    KIND_MESSAGE_RECEIPT_PROCESSED
+));
+const _: () = assert!(!is_ephemeral(KIND_MESSAGE_RECEIPT_RENDERED));
+const _: () = assert!(!is_replaceable(KIND_MESSAGE_RECEIPT_RENDERED));
+const _: () = assert!(!is_parameterized_replaceable(KIND_MESSAGE_RECEIPT_RENDERED));
 
 #[cfg(test)]
 mod tests {
@@ -829,6 +848,19 @@ mod tests {
         let mut seen = std::collections::HashSet::new();
         for &k in ALL_KINDS {
             assert!(seen.insert(k), "duplicate kind value: {k}");
+        }
+    }
+
+    #[test]
+    fn message_receipt_kinds_are_registered_regular_stored_kinds() {
+        for kind in [
+            KIND_MESSAGE_RECEIPT_PROCESSED,
+            KIND_MESSAGE_RECEIPT_RENDERED,
+        ] {
+            assert!(ALL_KINDS.contains(&kind));
+            assert!(!is_ephemeral(kind));
+            assert!(!is_replaceable(kind));
+            assert!(!is_parameterized_replaceable(kind));
         }
     }
 
