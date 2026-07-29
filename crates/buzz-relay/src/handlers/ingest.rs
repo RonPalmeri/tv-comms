@@ -22,7 +22,8 @@ use buzz_core::kind::{
     KIND_HUDDLE_ENDED, KIND_HUDDLE_GUIDELINES, KIND_HUDDLE_PARTICIPANT_JOINED,
     KIND_HUDDLE_PARTICIPANT_LEFT, KIND_HUDDLE_STARTED, KIND_IA_ARCHIVE_REQUEST,
     KIND_IA_UNARCHIVE_REQUEST, KIND_LONG_FORM, KIND_MANAGED_AGENT, KIND_MEMBER_ADDED_NOTIFICATION,
-    KIND_MEMBER_REMOVED_NOTIFICATION, KIND_MODERATION_BAN, KIND_MODERATION_RESOLVE_REPORT,
+    KIND_MEMBER_REMOVED_NOTIFICATION, KIND_MESSAGE_RECEIPT_PROCESSED,
+    KIND_MESSAGE_RECEIPT_RENDERED, KIND_MODERATION_BAN, KIND_MODERATION_RESOLVE_REPORT,
     KIND_MODERATION_TIMEOUT, KIND_MODERATION_UNBAN, KIND_MODERATION_UNTIMEOUT, KIND_MUTE_LIST,
     KIND_NIP29_CREATE_GROUP, KIND_NIP29_DELETE_EVENT, KIND_NIP29_DELETE_GROUP,
     KIND_NIP29_EDIT_METADATA, KIND_NIP29_JOIN_REQUEST, KIND_NIP29_LEAVE_REQUEST,
@@ -223,6 +224,9 @@ fn required_scope_for_kind(kind: u32, event: &Event) -> Result<Scope, &'static s
         // Ingest persists them to `moderation_reports` and suppresses public
         // storage/fanout; reports are signals, never enforcement triggers.
         KIND_REPORT | KIND_PRODUCT_FEEDBACK => Ok(Scope::MessagesWrite),
+        KIND_MESSAGE_RECEIPT_PROCESSED | KIND_MESSAGE_RECEIPT_RENDERED => {
+            Ok(Scope::MessagesWrite)
+        }
         // Community moderation commands are direct, mod-authz-gated writes.
         // Scope only proves the transport can submit message writes; the
         // command handler owns role/capability authorization.
@@ -735,6 +739,145 @@ fn count_e_tags(event: &Event) -> usize {
         .iter()
         .filter(|t| t.kind().to_string() == "e")
         .count()
+}
+
+struct ProcessedReceiptTarget {
+    target_event_id: Vec<u8>,
+    target_event_created_at: chrono::DateTime<Utc>,
+    target_channel_id: Option<Uuid>,
+    participant_pubkey: Vec<u8>,
+    supersedes_event_id: Option<Vec<u8>>,
+}
+
+fn is_lower_hex_32(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+fn exact_single_tag<'a>(event: &'a Event, name: &str) -> Result<Option<&'a str>, String> {
+    let mut values = Vec::new();
+    for tag in event.tags.iter() {
+        let parts = tag.as_slice();
+        if parts.first().map(|s| s.as_str()) != Some(name) {
+            continue;
+        }
+        if parts.len() != 2 {
+            return Err(format!(
+                "processed receipt `{name}` tag must have exactly two elements"
+            ));
+        }
+        values.push(parts[1].as_str());
+    }
+    if values.len() > 1 {
+        return Err(format!(
+            "processed receipt must have exactly one `{name}` tag (got {})",
+            values.len()
+        ));
+    }
+    Ok(values.into_iter().next())
+}
+
+async fn validate_processed_receipt(
+    community_id: CommunityId,
+    event: &Event,
+    state: &AppState,
+) -> Result<ProcessedReceiptTarget, String> {
+    let target_hex = exact_single_tag(event, "e")?
+        .ok_or_else(|| "processed receipt must have exactly one `e` tag (got 0)".to_string())?;
+    if !is_lower_hex_32(target_hex) {
+        return Err("processed receipt `e` tag must be 64 lowercase hex chars".to_string());
+    }
+    let participant_hex = exact_single_tag(event, "p")?
+        .ok_or_else(|| "processed receipt must have exactly one `p` tag (got 0)".to_string())?;
+    if !is_lower_hex_32(participant_hex) {
+        return Err("processed receipt `p` tag must be 64 lowercase hex chars".to_string());
+    }
+    let h_tag = exact_single_tag(event, "h")?;
+    let supersedes_event_id = match exact_single_tag(event, "supersedes")? {
+        Some(value) => {
+            if !is_lower_hex_32(value) {
+                return Err(
+                    "processed receipt `supersedes` tag must be 64 lowercase hex chars".to_string(),
+                );
+            }
+            Some(hex::decode(value).map_err(|_| "invalid supersedes event ID".to_string())?)
+        }
+        None => None,
+    };
+
+    let target_event_id =
+        hex::decode(target_hex).map_err(|_| "invalid processed receipt target id".to_string())?;
+    let target_event = state
+        .db
+        .get_event_by_id(community_id, &target_event_id)
+        .await
+        .map_err(|e| format!("db error looking up processed receipt target: {e}"))?
+        .ok_or_else(|| "processed receipt target event not found".to_string())?;
+
+    match (target_event.channel_id, h_tag) {
+        (Some(target_ch), Some(h)) => {
+            let receipt_ch =
+                Uuid::parse_str(h).map_err(|_| "processed receipt `h` tag must be a UUID")?;
+            if receipt_ch != target_ch {
+                return Err("processed receipt `h` tag does not match target channel".to_string());
+            }
+        }
+        (Some(_), None) => {
+            return Err(
+                "processed receipt for channel-scoped target must include matching `h` tag"
+                    .to_string(),
+            );
+        }
+        (None, Some(_)) => {
+            return Err(
+                "processed receipt for global target must not include an `h` tag".to_string(),
+            );
+        }
+        (None, None) => {}
+    }
+
+    let participant_pubkey =
+        hex::decode(participant_hex).map_err(|_| "invalid participant pubkey".to_string())?;
+    let signer_pubkey = event.pubkey.to_bytes().to_vec();
+    if signer_pubkey != participant_pubkey {
+        let signer_owns_participant = state
+            .db
+            .is_agent_owner(community_id, &participant_pubkey, &signer_pubkey)
+            .await
+            .map_err(|e| format!("db error checking processed receipt delegation: {e}"))?;
+        if !signer_owns_participant {
+            return Err(
+                "restricted: processed receipt signer must be the participant or participant owner"
+                    .to_string(),
+            );
+        }
+    }
+
+    if let Some(channel_id) = target_event.channel_id {
+        let is_participant = state
+            .is_member_cached(community_id, channel_id, &participant_pubkey)
+            .await
+            .map_err(|e| format!("db error checking processed receipt membership: {e}"))?;
+        if !is_participant {
+            return Err(
+                "restricted: processed receipt participant is not a channel member".to_string(),
+            );
+        }
+    }
+
+    let target_event_created_at =
+        chrono::DateTime::from_timestamp(target_event.event.created_at.as_secs() as i64, 0)
+            .ok_or_else(|| "target event has invalid timestamp".to_string())?;
+
+    Ok(ProcessedReceiptTarget {
+        target_event_id,
+        target_event_created_at,
+        target_channel_id: target_event.channel_id,
+        participant_pubkey,
+        supersedes_event_id,
+    })
 }
 
 /// Extract the effective author of a stored event (handles workflow-generated and
@@ -1812,6 +1955,7 @@ async fn ingest_event_inner(
         let skip_membership = kind_u32 == KIND_NIP29_JOIN_REQUEST
             || kind_u32 == KIND_NIP29_CREATE_GROUP
             || kind_u32 == KIND_STREAM_MESSAGE_EDIT
+            || kind_u32 == KIND_MESSAGE_RECEIPT_PROCESSED
             || kind_u32 == KIND_NIP29_EDIT_METADATA
             || kind_u32 == KIND_NIP29_DELETE_EVENT
             || kind_u32 == KIND_NIP29_DELETE_GROUP;
@@ -2059,6 +2203,22 @@ async fn ingest_event_inner(
             ));
         }
     }
+
+    if kind_u32 == KIND_MESSAGE_RECEIPT_RENDERED {
+        return Err(IngestError::Rejected(
+            "invalid: rendered receipts are reserved and not accepted in this slice".into(),
+        ));
+    }
+
+    let processed_receipt_target = if kind_u32 == KIND_MESSAGE_RECEIPT_PROCESSED {
+        Some(
+            validate_processed_receipt(tenant.community(), &event, state)
+                .await
+                .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?,
+        )
+    } else {
+        None
+    };
 
     if kind_u32 == KIND_EVENT_REMINDER {
         validate_event_reminder(&event)
@@ -2409,7 +2569,33 @@ async fn ingest_event_inner(
         });
     }
 
-    let (stored_event, was_inserted) = if buzz_core::kind::is_replaceable(kind_u32) {
+    let (stored_event, was_inserted) = if let Some(target) = processed_receipt_target {
+        match state
+            .db
+            .insert_processed_receipt_event(
+                tenant.community(),
+                &event,
+                &target.target_event_id,
+                target.target_event_created_at,
+                target.target_channel_id,
+                &target.participant_pubkey,
+                target.supersedes_event_id.as_deref(),
+            )
+            .await
+            .map_err(|e| IngestError::Internal(format!("error: database error: {e}")))?
+        {
+            buzz_db::event::ProcessedReceiptInsertOutcome::Duplicate => {
+                return Ok(IngestResult {
+                    event_id: event_id_hex,
+                    accepted: true,
+                    message: "duplicate:".into(),
+                });
+            }
+            buzz_db::event::ProcessedReceiptInsertOutcome::Inserted { stored_event, .. } => {
+                (*stored_event, true)
+            }
+        }
+    } else if buzz_core::kind::is_replaceable(kind_u32) {
         // NIP-16 replaceable event — atomic replace with stale-write protection.
         // channel_id is None for global kinds (0, 1, 3) due to step 5b above.
         state

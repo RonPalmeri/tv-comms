@@ -135,6 +135,20 @@ pub enum ReactionEventInsertOutcome {
     },
 }
 
+/// Result of atomically inserting a processed receipt and updating its projection.
+#[derive(Debug)]
+pub enum ProcessedReceiptInsertOutcome {
+    /// The exact signed receipt event was already stored.
+    Duplicate,
+    /// Receipt event and projection transaction committed.
+    Inserted {
+        /// Stored receipt event.
+        stored_event: Box<StoredEvent>,
+        /// Whether this receipt became the current projection for the participant/target.
+        projected: bool,
+    },
+}
+
 /// Maximum length for a `d_tag` value (bytes). NIP-33 d-tags are short identifiers;
 /// anything beyond this is either a bug or abuse.
 pub const D_TAG_MAX_LEN: usize = 1024;
@@ -1231,6 +1245,80 @@ pub async fn insert_event_with_thread_metadata(
             .await?;
     tx.commit().await?;
     Ok(result)
+}
+
+/// Atomically persist a kind:9045 receipt and converge its processed projection.
+#[allow(clippy::too_many_arguments)]
+pub async fn insert_processed_receipt_event(
+    pool: &PgPool,
+    community_id: CommunityId,
+    receipt_event: &Event,
+    target_event_id: &[u8],
+    target_event_created_at: DateTime<Utc>,
+    target_channel_id: Option<Uuid>,
+    participant_pubkey: &[u8],
+    supersedes_event_id: Option<&[u8]>,
+) -> Result<ProcessedReceiptInsertOutcome> {
+    let mut tx = pool.begin().await?;
+    let (stored_event, was_inserted) = insert_event_with_thread_metadata_tx(
+        &mut tx,
+        community_id,
+        receipt_event,
+        target_channel_id,
+        None,
+    )
+    .await?;
+    if !was_inserted {
+        tx.commit().await?;
+        return Ok(ProcessedReceiptInsertOutcome::Duplicate);
+    }
+
+    let receipt_created_at_secs = receipt_event.created_at.as_secs() as i64;
+    let receipt_created_at = DateTime::from_timestamp(receipt_created_at_secs, 0)
+        .ok_or(DbError::InvalidTimestamp(receipt_created_at_secs))?;
+    let author_pubkey = receipt_event.pubkey.to_bytes();
+    let receipt_event_id = receipt_event.id.as_bytes();
+    let result = sqlx::query(
+        r#"
+        INSERT INTO message_receipt_processed
+            (community_id, target_event_created_at, target_event_id, target_channel_id,
+             participant_pubkey, author_pubkey, receipt_event_created_at, receipt_event_id,
+             supersedes_event_id)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+        ON CONFLICT (community_id, target_event_id, participant_pubkey)
+        DO UPDATE SET
+            target_event_created_at = EXCLUDED.target_event_created_at,
+            target_channel_id = EXCLUDED.target_channel_id,
+            author_pubkey = EXCLUDED.author_pubkey,
+            receipt_event_created_at = EXCLUDED.receipt_event_created_at,
+            receipt_event_id = EXCLUDED.receipt_event_id,
+            supersedes_event_id = EXCLUDED.supersedes_event_id,
+            updated_at = NOW()
+        WHERE message_receipt_processed.receipt_event_created_at < EXCLUDED.receipt_event_created_at
+           OR (
+                message_receipt_processed.receipt_event_created_at = EXCLUDED.receipt_event_created_at
+                AND message_receipt_processed.receipt_event_id < EXCLUDED.receipt_event_id
+           )
+        "#,
+    )
+    .bind(community_id.as_uuid())
+    .bind(target_event_created_at)
+    .bind(target_event_id)
+    .bind(target_channel_id)
+    .bind(participant_pubkey)
+    .bind(author_pubkey.as_slice())
+    .bind(receipt_created_at)
+    .bind(receipt_event_id)
+    .bind(supersedes_event_id)
+    .execute(&mut *tx)
+    .await?;
+
+    let projected = result.rows_affected() > 0;
+    tx.commit().await?;
+    Ok(ProcessedReceiptInsertOutcome::Inserted {
+        stored_event: Box::new(stored_event),
+        projected,
+    })
 }
 
 /// Atomically insert a kind:7 reaction event and its reaction row.

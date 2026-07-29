@@ -22,7 +22,15 @@ pub fn filters_match(filters: &[Filter], event: &StoredEvent) -> bool {
 /// a known event id) still cannot read another user's private event.
 pub fn reader_authorized_for_event(event: &nostr::Event, reader_pubkey_hex: &str) -> bool {
     let kind = crate::kind::event_kind_u32(event);
-    if kind != crate::kind::KIND_DM_VISIBILITY && kind != crate::kind::KIND_AGENT_TURN_METRIC {
+    if kind != crate::kind::KIND_DM_VISIBILITY
+        && kind != crate::kind::KIND_AGENT_TURN_METRIC
+        && kind != crate::kind::KIND_MESSAGE_RECEIPT_PROCESSED
+    {
+        return true;
+    }
+    if kind == crate::kind::KIND_MESSAGE_RECEIPT_PROCESSED
+        && event.pubkey.to_hex() == reader_pubkey_hex
+    {
         return true;
     }
     let p = nostr::SingleLetterTag::lowercase(nostr::Alphabet::P);
