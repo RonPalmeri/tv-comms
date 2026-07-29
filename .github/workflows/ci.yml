@@ -1054,11 +1054,10 @@ jobs:
           MESH_REV_SHORT: ${{ steps.mesh_rev.outputs.short }}
         run: |
           set -euo pipefail
-          cargo fetch --manifest-path desktop/src-tauri/Cargo.toml
-          SHORT="$MESH_REV_SHORT"
-          MESH_ROOT=$(find "${CARGO_HOME:-$HOME/.cargo}/git/checkouts" -path "*/$SHORT" -type d -name "$SHORT" | head -1)
+          MESH_ROOT=$(cargo metadata --manifest-path desktop/src-tauri/Cargo.toml --format-version 1 --features mesh-llm \
+            | python3 -c 'import json,pathlib,sys; d=json.load(sys.stdin); p=pathlib.Path(next(x["manifest_path"] for x in d["packages"] if x["name"] == "mesh-llm-sdk")).parent; print(next(x for x in (p, *p.parents) if (x / "scripts/prepare-llama.sh").is_file()))')
           if [[ -z "$MESH_ROOT" ]]; then
-            echo "::error::mesh-llm checkout for $SHORT not found after cargo fetch"
+            echo "::error::mesh-llm checkout not found from cargo metadata"
             exit 1
           fi
           export LLAMA_STAGE_BACKEND=metal
