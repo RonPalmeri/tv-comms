@@ -1,5 +1,6 @@
 import type {
   TimelineMessage,
+  TimelineProcessedReceipts,
   TimelineReaction,
 } from "@/features/messages/types";
 
@@ -64,6 +65,31 @@ export function reactionsEqual(
       ) {
         return false;
       }
+    }
+  }
+  return true;
+}
+
+export function processedReceiptsEqual(
+  a: TimelineProcessedReceipts | undefined,
+  b: TimelineProcessedReceipts | undefined,
+): boolean {
+  if (a === b) return true;
+  if (
+    !a ||
+    !b ||
+    a.count !== b.count ||
+    a.total !== b.total ||
+    a.users.length !== b.users.length
+  ) {
+    return false;
+  }
+  for (let i = 0; i < a.users.length; i += 1) {
+    if (
+      a.users[i].pubkey !== b.users[i].pubkey ||
+      a.users[i].displayName !== b.users[i].displayName
+    ) {
+      return false;
     }
   }
   return true;

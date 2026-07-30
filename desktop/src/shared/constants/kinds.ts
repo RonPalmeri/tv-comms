@@ -15,6 +15,7 @@ export const KIND_MODERATION_UNBAN = 9041;
 export const KIND_MODERATION_TIMEOUT = 9042;
 export const KIND_MODERATION_UNTIMEOUT = 9043;
 export const KIND_MODERATION_RESOLVE_REPORT = 9044;
+export const KIND_MESSAGE_RECEIPT_PROCESSED = 9045;
 export const KIND_STREAM_MESSAGE_V2 = 40002;
 export const KIND_STREAM_MESSAGE_EDIT = 40003;
 export const KIND_CHANNEL_THREAD_SUMMARY = 39005;
@@ -88,6 +89,7 @@ export const HOME_MENTION_EVENT_KINDS = [...CHANNEL_MESSAGE_EVENT_KINDS];
 export const CHANNEL_EVENT_KINDS = [
   KIND_DELETION, // 5 — NIP-09 event deletions
   KIND_REACTION, // 7 — NIP-25 reactions
+  KIND_MESSAGE_RECEIPT_PROCESSED, // 9045 — per-participant processed receipts
   KIND_NIP29_DELETE_EVENT, // 9005 — NIP-29 / Buzz-native deletions
   ...CHANNEL_MESSAGE_EVENT_KINDS,
   40001, // legacy: pre-migration stream messages
@@ -101,8 +103,8 @@ export const CHANNEL_EVENT_KINDS = [
 ] as const;
 
 // Auxiliary (non-row) timeline kinds: events that overlay onto or hide an
-// existing message rather than rendering their own row — reactions, edits, and
-// deletions. History fetches request the visible content kinds only, so the
+// existing message rather than rendering their own row — reactions, processed
+// receipts, edits, and deletions. History fetches request visible content kinds only, so the
 // `limit` budget buys visible message depth instead of being diluted by these
 // (on a reaction-heavy channel a 200-event window was only ~136 messages).
 // They are backfilled separately by `#e` reference over the loaded message ids
@@ -112,6 +114,7 @@ export const CHANNEL_EVENT_KINDS = [
 export const CHANNEL_AUX_EVENT_KINDS = [
   KIND_DELETION, // 5 — NIP-09 event deletions
   KIND_REACTION, // 7 — NIP-25 reactions
+  KIND_MESSAGE_RECEIPT_PROCESSED, // 9045 — sender-side processed state
   KIND_NIP29_DELETE_EVENT, // 9005 — NIP-29 / Buzz-native deletions
   KIND_STREAM_MESSAGE_EDIT, // 40003 — message edits
 ] as const;

@@ -11,6 +11,15 @@ export type TimelineReaction = {
   }>;
 };
 
+export type TimelineProcessedReceipts = {
+  count: number;
+  total?: number;
+  users: Array<{
+    pubkey: string;
+    displayName: string;
+  }>;
+};
+
 export type TimelineMessage = {
   id: string;
   /** Stable local key used to avoid remounting optimistic rows on send ack. */
@@ -49,4 +58,6 @@ export type TimelineMessage = {
   kind?: number;
   tags?: string[][];
   reactions?: TimelineReaction[];
+  /** Latest relay-validated processed receipt for each channel participant. */
+  processedReceipts?: TimelineProcessedReceipts;
 };

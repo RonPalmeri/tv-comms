@@ -4,6 +4,7 @@ import { finalizeEvent, getPublicKey } from "nostr-tools/pure";
 
 import {
   collectMessageAuthorPubkeys,
+  collectMessageProfilePubkeys,
   collectReactionActorPubkeys,
   countTopLevelTimelineRows,
   formatTimelineMessages,
@@ -27,6 +28,13 @@ const PUBKEY_B =
 const RELAY_SECRET = new Uint8Array(32).fill(3);
 const RELAY_PUBKEY = getPublicKey(RELAY_SECRET);
 const CHANNEL_ID = "36411e44-0e2d-4cfe-bd6e-567eb169db9f";
+const CHANNEL = {
+  id: CHANNEL_ID,
+  channelType: "group",
+  name: "Receipts",
+  participants: ["Sender", "Alice"],
+  participantPubkeys: [PUBKEY_A, PUBKEY_B],
+};
 
 function streamMessage(overrides = {}) {
   return {
@@ -87,6 +95,104 @@ function huddleStarted(overrides = {}) {
     ...overrides,
   };
 }
+
+function processedReceipt(targetId, participantPubkey, overrides = {}) {
+  return {
+    id: HEX64_B,
+    pubkey: PUBKEY_A,
+    kind: 9045,
+    created_at: 1_700_000_001,
+    content: "",
+    tags: [
+      ["e", targetId],
+      ["p", participantPubkey],
+      ["h", CHANNEL_ID],
+    ],
+    sig: "sig",
+    ...overrides,
+  };
+}
+
+test("processed receipts render only on the sender's message with a channel denominator", () => {
+  const sent = streamMessage();
+  const receipt = processedReceipt(sent.id, PUBKEY_B);
+  const profiles = {
+    [PUBKEY_B]: { displayName: "Alice" },
+  };
+
+  const senderView = formatTimelineMessages(
+    [sent, receipt],
+    CHANNEL,
+    PUBKEY_A,
+    null,
+    profiles,
+  );
+  assert.deepEqual(senderView[0].processedReceipts, {
+    count: 1,
+    total: 1,
+    users: [{ pubkey: PUBKEY_B, displayName: "Alice" }],
+  });
+
+  const recipientView = formatTimelineMessages(
+    [sent, receipt],
+    CHANNEL,
+    PUBKEY_B,
+    null,
+    profiles,
+  );
+  assert.equal(recipientView[0].processedReceipts, undefined);
+});
+
+test("processed receipts collapse duplicate participant events and reject malformed context", () => {
+  const sent = streamMessage();
+  const first = processedReceipt(sent.id, PUBKEY_B, {
+    id: hex64("1"),
+    created_at: 10,
+  });
+  const latest = processedReceipt(sent.id, PUBKEY_B, {
+    id: hex64("2"),
+    created_at: 20,
+    tags: [
+      ["e", sent.id],
+      ["p", PUBKEY_B],
+      ["h", CHANNEL_ID],
+      ["supersedes", first.id],
+    ],
+  });
+  const wrongChannel = processedReceipt(sent.id, PUBKEY_B, {
+    id: hex64("3"),
+    created_at: 30,
+    tags: [
+      ["e", sent.id],
+      ["p", PUBKEY_B],
+      ["h", "wrong-channel"],
+    ],
+  });
+  const duplicateP = processedReceipt(sent.id, PUBKEY_B, {
+    id: hex64("4"),
+    created_at: 40,
+    tags: [
+      ["e", sent.id],
+      ["p", PUBKEY_B],
+      ["p", PUBKEY_A],
+      ["h", CHANNEL_ID],
+    ],
+  });
+
+  const [message] = formatTimelineMessages(
+    [sent, first, latest, wrongChannel, duplicateP],
+    CHANNEL,
+    PUBKEY_A,
+    null,
+  );
+  assert.equal(message.processedReceipts?.count, 1);
+  assert.equal(message.processedReceipts?.users[0].pubkey, PUBKEY_B);
+});
+
+test("processed receipt participant pubkeys are included in profile hydration", () => {
+  const receipt = processedReceipt(HEX64_A, PUBKEY_B);
+  assert.ok(collectMessageProfilePubkeys([receipt]).includes(PUBKEY_B));
+});
 
 // ---------------------------------------------------------------------------
 // Keystone regression: aux events (edits/deletions) apply by `#e` reference,
