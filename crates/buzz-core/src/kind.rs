@@ -310,7 +310,7 @@ pub const KIND_MODERATION_UNTIMEOUT: u32 = 9043;
 pub const KIND_MODERATION_RESOLVE_REPORT: u32 = 9044;
 /// Buzz message receipt: participant-authenticated channel processed signal.
 pub const KIND_MESSAGE_RECEIPT_PROCESSED: u32 = 9045;
-/// Buzz message receipt: reserved for rendered/read receipts; rejected in this slice.
+/// Buzz message receipt: participant-authenticated display/rendered signal.
 pub const KIND_MESSAGE_RECEIPT_RENDERED: u32 = 9046;
 
 /// Returns `true` for community moderation command kinds (9040–9044).
@@ -860,6 +860,10 @@ mod tests {
         }
         assert!(
             !RESULT_GATED_KINDS.contains(&KIND_MESSAGE_RECEIPT_PROCESSED),
+            "channel receipts use channel membership, never client-authored p-tag privacy"
+        );
+        assert!(
+            !RESULT_GATED_KINDS.contains(&KIND_MESSAGE_RECEIPT_RENDERED),
             "channel receipts use channel membership, never client-authored p-tag privacy"
         );
     }

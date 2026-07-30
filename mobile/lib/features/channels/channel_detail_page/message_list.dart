@@ -41,6 +41,33 @@ class _MessageList extends HookConsumerWidget {
     final didOpenInitialThread = useRef(false);
     final didJumpToInitialMessage = useRef(false);
 
+    void emitRenderedForVisiblePositions(Iterable<ItemPosition> positions) {
+      final normalizedCurrent = currentPubkey?.toLowerCase();
+      if (normalizedCurrent == null) return;
+      final rawEvents =
+          ref.read(channelMessagesProvider(channelId)).value ??
+          const <NostrEvent>[];
+      final rawEventsById = {for (final event in rawEvents) event.id: event};
+
+      for (final position in positions) {
+        if (position.index >= displayEntries.length ||
+            position.itemTrailingEdge <= 0 ||
+            position.itemLeadingEdge >= 1) {
+          continue;
+        }
+        final chronIdx = displayEntries.length - 1 - position.index;
+        final event = rawEventsById[displayEntries[chronIdx].first.message.id];
+        if (event == null || event.pubkey.toLowerCase() == normalizedCurrent) {
+          continue;
+        }
+        unawaited(
+          ref
+              .read(renderedReceiptEmitterProvider.notifier)
+              .messageDisplayed(channelId: channelId, message: event),
+        );
+      }
+    }
+
     int? reversedIndexOf(String? messageId) {
       if (messageId == null) return null;
       final chronologicalIndex = displayEntries.indexWhere(
@@ -93,6 +120,7 @@ class _MessageList extends HookConsumerWidget {
       void onPositionsChanged() {
         final positions = itemPositionsListener.itemPositions.value;
         if (positions.isEmpty) return;
+        emitRenderedForVisiblePositions(positions);
         final nextIsAtLatest = latestIsAtBoundary();
         if (nextIsAtLatest) {
           if (!isAtLatest.value) isAtLatest.value = true;

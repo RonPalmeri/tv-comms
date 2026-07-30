@@ -1247,17 +1247,78 @@ pub async fn insert_event_with_thread_metadata(
     Ok(result)
 }
 
-/// Atomically persist a kind:9045 receipt and converge its processed projection.
+/// Atomically persist a kind:9045/9046 receipt and converge its class-specific
+/// projection.
 #[allow(clippy::too_many_arguments)]
-pub async fn insert_processed_receipt_event(
+pub async fn insert_message_receipt_event(
     pool: &PgPool,
     community_id: CommunityId,
     receipt_event: &Event,
+    receipt_kind: u32,
     target_event_id: &[u8],
     target_channel_id: Uuid,
     participant_pubkey: &[u8],
     supersedes_event_id: Option<&[u8]>,
 ) -> Result<ProcessedReceiptInsertOutcome> {
+    let (current_receipt_query, projection_query, receipt_label) = match receipt_kind {
+        buzz_core::kind::KIND_MESSAGE_RECEIPT_PROCESSED => (
+            "SELECT receipt_event_id FROM message_receipt_processed \
+                 WHERE community_id = $1 AND target_event_id = $2 AND participant_pubkey = $3",
+            r#"
+                INSERT INTO message_receipt_processed
+                    (community_id, target_event_created_at, target_event_id, target_channel_id,
+                     participant_pubkey, author_pubkey, receipt_event_created_at, receipt_event_id,
+                     supersedes_event_id)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+                ON CONFLICT (community_id, target_event_id, participant_pubkey)
+                DO UPDATE SET
+                    target_event_created_at = EXCLUDED.target_event_created_at,
+                    target_channel_id = EXCLUDED.target_channel_id,
+                    author_pubkey = EXCLUDED.author_pubkey,
+                    receipt_event_created_at = EXCLUDED.receipt_event_created_at,
+                    receipt_event_id = EXCLUDED.receipt_event_id,
+                    supersedes_event_id = EXCLUDED.supersedes_event_id,
+                    updated_at = NOW()
+                WHERE message_receipt_processed.receipt_event_created_at < EXCLUDED.receipt_event_created_at
+                   OR (
+                        message_receipt_processed.receipt_event_created_at = EXCLUDED.receipt_event_created_at
+                        AND message_receipt_processed.receipt_event_id < EXCLUDED.receipt_event_id
+                   )
+                "#,
+            "processed",
+        ),
+        buzz_core::kind::KIND_MESSAGE_RECEIPT_RENDERED => (
+            "SELECT receipt_event_id FROM message_receipt_rendered \
+                 WHERE community_id = $1 AND target_event_id = $2 AND participant_pubkey = $3",
+            r#"
+                INSERT INTO message_receipt_rendered
+                    (community_id, target_event_created_at, target_event_id, target_channel_id,
+                     participant_pubkey, author_pubkey, receipt_event_created_at, receipt_event_id,
+                     supersedes_event_id)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+                ON CONFLICT (community_id, target_event_id, participant_pubkey)
+                DO UPDATE SET
+                    target_event_created_at = EXCLUDED.target_event_created_at,
+                    target_channel_id = EXCLUDED.target_channel_id,
+                    author_pubkey = EXCLUDED.author_pubkey,
+                    receipt_event_created_at = EXCLUDED.receipt_event_created_at,
+                    receipt_event_id = EXCLUDED.receipt_event_id,
+                    supersedes_event_id = EXCLUDED.supersedes_event_id,
+                    updated_at = NOW()
+                WHERE message_receipt_rendered.receipt_event_created_at < EXCLUDED.receipt_event_created_at
+                   OR (
+                        message_receipt_rendered.receipt_event_created_at = EXCLUDED.receipt_event_created_at
+                        AND message_receipt_rendered.receipt_event_id < EXCLUDED.receipt_event_id
+                   )
+                "#,
+            "rendered",
+        ),
+        _ => {
+            return Err(DbError::InvalidData(
+                "unsupported message receipt kind".to_string(),
+            ));
+        }
+    };
     let mut tx = pool.begin().await?;
 
     // Membership mutations use this same per-channel advisory lock. Taking it
@@ -1281,13 +1342,13 @@ pub async fn insert_processed_receipt_event(
     .bind(target_event_id)
     .fetch_optional(&mut *tx)
     .await?
-    .ok_or_else(|| DbError::NotFound("processed receipt target event".to_string()))?;
+    .ok_or_else(|| DbError::NotFound(format!("{receipt_label} receipt target event")))?;
     let target_event_created_at: DateTime<Utc> = target_row.try_get("created_at")?;
     let stored_channel_id: Option<Uuid> = target_row.try_get("channel_id")?;
     if stored_channel_id != Some(target_channel_id) {
-        return Err(DbError::InvalidData(
-            "processed receipt h tag does not match a channel-scoped target".to_string(),
-        ));
+        return Err(DbError::InvalidData(format!(
+            "{receipt_label} receipt h tag does not match a channel-scoped target"
+        )));
     }
 
     let signer_pubkey = receipt_event.pubkey.to_bytes();
@@ -1303,9 +1364,9 @@ pub async fn insert_processed_receipt_event(
         .await?
         .flatten();
         if owner.as_deref() != Some(signer_pubkey.as_slice()) {
-            return Err(DbError::AccessDenied(
-                "processed receipt signer must be the participant or its active owner".to_string(),
-            ));
+            return Err(DbError::AccessDenied(format!(
+                "{receipt_label} receipt signer must be the participant or its active owner"
+            )));
         }
     }
 
@@ -1323,46 +1384,42 @@ pub async fn insert_processed_receipt_event(
     .fetch_one(&mut *tx)
     .await?;
     if !participant_is_member {
-        return Err(DbError::AccessDenied(
-            "processed receipt participant is not an active channel member".to_string(),
-        ));
+        return Err(DbError::AccessDenied(format!(
+            "{receipt_label} receipt participant is not an active channel member"
+        )));
     }
 
-    let current_receipt: Option<Vec<u8>> = sqlx::query_scalar(
-        "SELECT receipt_event_id FROM message_receipt_processed \
-         WHERE community_id = $1 AND target_event_id = $2 AND participant_pubkey = $3",
-    )
-    .bind(community_id.as_uuid())
-    .bind(target_event_id)
-    .bind(participant_pubkey)
-    .fetch_optional(&mut *tx)
-    .await?;
+    let current_receipt: Option<Vec<u8>> = sqlx::query_scalar(current_receipt_query)
+        .bind(community_id.as_uuid())
+        .bind(target_event_id)
+        .bind(participant_pubkey)
+        .fetch_optional(&mut *tx)
+        .await?;
 
     match (current_receipt.as_deref(), supersedes_event_id) {
         (None, None) => {}
         (None, Some(_)) => {
-            return Err(DbError::InvalidData(
-                "initial processed receipt cannot supersede another receipt".to_string(),
-            ));
+            return Err(DbError::InvalidData(format!(
+                "initial {receipt_label} receipt cannot supersede another receipt"
+            )));
         }
         (Some(current), None) => {
             if current != receipt_event.id.as_bytes() {
-                return Err(DbError::InvalidData(
-                    "replacement processed receipt must supersede the current receipt".to_string(),
-                ));
+                return Err(DbError::InvalidData(format!(
+                    "replacement {receipt_label} receipt must supersede the current receipt"
+                )));
             }
         }
         (Some(current), Some(supersedes)) => {
             if supersedes == receipt_event.id.as_bytes() {
-                return Err(DbError::InvalidData(
-                    "processed receipt cannot supersede itself".to_string(),
-                ));
+                return Err(DbError::InvalidData(format!(
+                    "{receipt_label} receipt cannot supersede itself"
+                )));
             }
             if supersedes != current {
-                return Err(DbError::InvalidData(
-                    "processed receipt supersedes tag must reference the current receipt"
-                        .to_string(),
-                ));
+                return Err(DbError::InvalidData(format!(
+                    "{receipt_label} receipt supersedes tag must reference the current receipt"
+                )));
             }
         }
     }
@@ -1385,40 +1442,18 @@ pub async fn insert_processed_receipt_event(
         .ok_or(DbError::InvalidTimestamp(receipt_created_at_secs))?;
     let author_pubkey = receipt_event.pubkey.to_bytes();
     let receipt_event_id = receipt_event.id.as_bytes();
-    let result = sqlx::query(
-        r#"
-        INSERT INTO message_receipt_processed
-            (community_id, target_event_created_at, target_event_id, target_channel_id,
-             participant_pubkey, author_pubkey, receipt_event_created_at, receipt_event_id,
-             supersedes_event_id)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-        ON CONFLICT (community_id, target_event_id, participant_pubkey)
-        DO UPDATE SET
-            target_event_created_at = EXCLUDED.target_event_created_at,
-            target_channel_id = EXCLUDED.target_channel_id,
-            author_pubkey = EXCLUDED.author_pubkey,
-            receipt_event_created_at = EXCLUDED.receipt_event_created_at,
-            receipt_event_id = EXCLUDED.receipt_event_id,
-            supersedes_event_id = EXCLUDED.supersedes_event_id,
-            updated_at = NOW()
-        WHERE message_receipt_processed.receipt_event_created_at < EXCLUDED.receipt_event_created_at
-           OR (
-                message_receipt_processed.receipt_event_created_at = EXCLUDED.receipt_event_created_at
-                AND message_receipt_processed.receipt_event_id < EXCLUDED.receipt_event_id
-           )
-        "#,
-    )
-    .bind(community_id.as_uuid())
-    .bind(target_event_created_at)
-    .bind(target_event_id)
-    .bind(Some(target_channel_id))
-    .bind(participant_pubkey)
-    .bind(author_pubkey.as_slice())
-    .bind(receipt_created_at)
-    .bind(receipt_event_id)
-    .bind(supersedes_event_id)
-    .execute(&mut *tx)
-    .await?;
+    let result = sqlx::query(projection_query)
+        .bind(community_id.as_uuid())
+        .bind(target_event_created_at)
+        .bind(target_event_id)
+        .bind(Some(target_channel_id))
+        .bind(participant_pubkey)
+        .bind(author_pubkey.as_slice())
+        .bind(receipt_created_at)
+        .bind(receipt_event_id)
+        .bind(supersedes_event_id)
+        .execute(&mut *tx)
+        .await?;
 
     let projected = result.rows_affected() > 0;
     tx.commit().await?;
@@ -1426,6 +1461,31 @@ pub async fn insert_processed_receipt_event(
         stored_event: Box::new(stored_event),
         projected,
     })
+}
+
+/// Backward-compatible processed-only entry point used by existing callers
+/// and tests.
+#[allow(clippy::too_many_arguments)]
+pub async fn insert_processed_receipt_event(
+    pool: &PgPool,
+    community_id: CommunityId,
+    receipt_event: &Event,
+    target_event_id: &[u8],
+    target_channel_id: Uuid,
+    participant_pubkey: &[u8],
+    supersedes_event_id: Option<&[u8]>,
+) -> Result<ProcessedReceiptInsertOutcome> {
+    insert_message_receipt_event(
+        pool,
+        community_id,
+        receipt_event,
+        buzz_core::kind::KIND_MESSAGE_RECEIPT_PROCESSED,
+        target_event_id,
+        target_channel_id,
+        participant_pubkey,
+        supersedes_event_id,
+    )
+    .await
 }
 
 /// Atomically insert a kind:7 reaction event and its reaction row.

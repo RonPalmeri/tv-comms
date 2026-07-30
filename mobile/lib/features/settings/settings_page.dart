@@ -13,6 +13,7 @@ import '../../shared/widgets/app_list.dart';
 import '../../shared/widgets/app_list_card.dart';
 import '../../shared/widgets/frosted_app_bar.dart';
 import '../../shared/widgets/frosted_scaffold.dart';
+import '../channels/message_receipts.dart';
 import 'accent_picker_page.dart';
 import 'theme_picker_page.dart';
 
@@ -43,6 +44,7 @@ class SettingsPage extends HookConsumerWidget {
                 profileHeader,
                 const _AppearanceSection(),
                 const _ConnectionSection(),
+                const _ReceiptPrivacySection(),
                 const _RemoveCommunitySection(),
               ],
             ),
@@ -51,6 +53,31 @@ class SettingsPage extends HookConsumerWidget {
             _VersionFooter(version: packageInfo.data!.version),
         ],
       ),
+    );
+  }
+}
+
+class _ReceiptPrivacySection extends ConsumerWidget {
+  const _ReceiptPrivacySection();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final enabled = ref.watch(renderedReceiptPreferenceProvider);
+    return AppListCard(
+      label: 'Privacy',
+      children: [
+        SwitchListTile.adaptive(
+          key: const ValueKey('rendered-receipts-toggle'),
+          value: enabled,
+          title: const Text('Send rendered receipts'),
+          subtitle: const Text(
+            'When off, other participants see your status as unknown.',
+          ),
+          onChanged: (value) => ref
+              .read(renderedReceiptPreferenceProvider.notifier)
+              .setEnabled(value),
+        ),
+      ],
     );
   }
 }

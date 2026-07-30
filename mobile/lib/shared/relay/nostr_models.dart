@@ -12,6 +12,8 @@ abstract final class EventKind {
   static const reaction = 7;
   static const streamMessage = 9;
   static const nip29DeleteEvent = 9005;
+  static const messageReceiptProcessed = 9045;
+  static const messageReceiptRendered = 9046;
   static const presenceUpdate = 20001;
   static const typingIndicator = 20002;
   static const auth = 22242;
@@ -53,6 +55,8 @@ abstract final class EventKind {
   static const channelEventKinds = [
     deletion, // 5
     reaction, // 7
+    messageReceiptProcessed, // 9045
+    messageReceiptRendered, // 9046
     nip29DeleteEvent, // 9005 — Buzz-native deletion
     ...channelMessageEventKinds,
     40001, // legacy pre-migration stream messages
@@ -69,6 +73,8 @@ abstract final class EventKind {
   static const channelAuxEventKinds = [
     deletion,
     reaction,
+    messageReceiptProcessed,
+    messageReceiptRendered,
     nip29DeleteEvent,
     streamMessageEdit,
   ];

@@ -1039,7 +1039,8 @@ void main() {
         ]);
         await tester.pumpAndSettle();
 
-        expect(findRichText('Newest live update'), findsNothing);
+        final newestFinder = findRichText('Newest live update');
+        expect(newestFinder.hitTestable(), findsNothing);
         expect(
           find.byKey(const ValueKey('channel-jump-to-latest')),
           findsOneWidget,

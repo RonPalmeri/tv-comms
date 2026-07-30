@@ -1242,6 +1242,7 @@ mod tests {
             "scheduled_workflow_fires",
             "audit_log",
             "message_receipt_processed",
+            "message_receipt_rendered",
         ] {
             let exists = sqlx::query_scalar::<_, bool>(
                 "SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = 'public' AND table_name = $1)",
