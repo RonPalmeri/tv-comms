@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import '../../shared/relay/relay.dart';
 import '../../shared/custom_emoji/custom_emoji.dart';
 import 'channel_window.dart';
+import 'message_receipts.dart';
 
 enum SystemEventType {
   memberJoined,
@@ -150,6 +151,8 @@ class TimelineMessage {
 
   /// Aggregated reactions on this message.
   final List<TimelineReaction> reactions;
+  final MessageReceiptSummary? processedReceipts;
+  final MessageReceiptSummary? renderedReceipts;
 
   /// Direct parent event ID (null for top-level messages).
   final String? parentId;
@@ -168,6 +171,8 @@ class TimelineMessage {
     this.systemEvent,
     this.mentionPubkeys = const [],
     this.reactions = const [],
+    this.processedReceipts,
+    this.renderedReceipts,
     this.parentId,
     this.rootId,
   });
@@ -314,7 +319,17 @@ List<List<MainTimelineEntry>> groupMembershipTimelineEntries(
 List<TimelineMessage> formatTimeline(
   List<NostrEvent> events, {
   String? currentPubkey,
+  Set<String> activeMemberPubkeys = const {},
+  String? channelId,
 }) {
+  final receiptFold = currentPubkey != null && channelId != null
+      ? foldMessageReceipts(
+          events,
+          channelId: channelId,
+          currentPubkey: currentPubkey,
+          activeMemberPubkeys: activeMemberPubkeys,
+        )
+      : const MessageReceiptFold(processed: {}, rendered: {});
   // 1. Collect deletion targets. Both kind:5 (NIP-09) and kind:9005
   // (Buzz-native) are deletion markers; mirror desktop's behavior.
   final deletedIds = <String>{};
@@ -473,6 +488,14 @@ List<TimelineMessage> formatTimeline(
           reactions: reactionsFor(event.id),
           parentId: threadRef.parentId,
           rootId: threadRef.rootId,
+          processedReceipts:
+              event.pubkey.toLowerCase() == normalizedCurrentPubkey
+              ? receiptFold.processed[event.id]
+              : null,
+          renderedReceipts:
+              event.pubkey.toLowerCase() == normalizedCurrentPubkey
+              ? receiptFold.rendered[event.id]
+              : null,
         ),
       );
     }

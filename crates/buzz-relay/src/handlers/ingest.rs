@@ -2158,13 +2158,10 @@ async fn ingest_event_inner(
         }
     }
 
-    if kind_u32 == KIND_MESSAGE_RECEIPT_RENDERED {
-        return Err(IngestError::Rejected(
-            "invalid: rendered receipts are reserved and not accepted in this slice".into(),
-        ));
-    }
-
-    let processed_receipt_target = if kind_u32 == KIND_MESSAGE_RECEIPT_PROCESSED {
+    let message_receipt_target = if matches!(
+        kind_u32,
+        KIND_MESSAGE_RECEIPT_PROCESSED | KIND_MESSAGE_RECEIPT_RENDERED
+    ) {
         Some(
             parse_processed_receipt(&event)
                 .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?,
@@ -2522,12 +2519,13 @@ async fn ingest_event_inner(
         });
     }
 
-    let (stored_event, was_inserted) = if let Some(target) = processed_receipt_target {
+    let (stored_event, was_inserted) = if let Some(target) = message_receipt_target {
         match state
             .db
-            .insert_processed_receipt_event(
+            .insert_message_receipt_event(
                 tenant.community(),
                 &event,
+                kind_u32,
                 &target.target_event_id,
                 target.target_channel_id,
                 &target.participant_pubkey,
@@ -2876,6 +2874,13 @@ mod tests {
             .expect("sign processed receipt")
     }
 
+    fn rendered_receipt(tags: Vec<Tag>) -> Event {
+        EventBuilder::new(Kind::Custom(KIND_MESSAGE_RECEIPT_RENDERED as u16), "")
+            .tags(tags)
+            .sign_with_keys(&nostr::Keys::generate())
+            .expect("sign rendered receipt")
+    }
+
     #[test]
     fn processed_receipt_parser_accepts_exact_channel_envelope() {
         let target = "11".repeat(32);
@@ -2892,6 +2897,23 @@ mod tests {
         assert_eq!(parsed.participant_pubkey, hex::decode(participant).unwrap());
         assert_eq!(parsed.target_channel_id, channel);
         assert!(parsed.supersedes_event_id.is_none());
+    }
+
+    #[test]
+    fn rendered_receipt_parser_accepts_same_strict_channel_envelope() {
+        let target = "11".repeat(32);
+        let participant = "22".repeat(32);
+        let channel = Uuid::new_v4();
+        let event = rendered_receipt(vec![
+            Tag::parse(["e", target.as_str()]).unwrap(),
+            Tag::parse(["p", participant.as_str()]).unwrap(),
+            Tag::parse(["h", channel.to_string().as_str()]).unwrap(),
+        ]);
+
+        let parsed = parse_processed_receipt(&event).expect("valid rendered receipt");
+        assert_eq!(parsed.target_event_id, hex::decode(target).unwrap());
+        assert_eq!(parsed.participant_pubkey, hex::decode(participant).unwrap());
+        assert_eq!(parsed.target_channel_id, channel);
     }
 
     #[test]

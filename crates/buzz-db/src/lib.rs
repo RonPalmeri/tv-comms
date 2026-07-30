@@ -1147,7 +1147,33 @@ impl Db {
         event::get_event_by_id(&self.pool, community_id, id_bytes).await
     }
 
-    /// Atomically persist a kind:9045 processed receipt and update its projection.
+    /// Atomically persist a kind:9045/9046 message receipt and update its
+    /// class-specific projection.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn insert_message_receipt_event(
+        &self,
+        community_id: CommunityId,
+        receipt_event: &nostr::Event,
+        receipt_kind: u32,
+        target_event_id: &[u8],
+        target_channel_id: Uuid,
+        participant_pubkey: &[u8],
+        supersedes_event_id: Option<&[u8]>,
+    ) -> Result<event::ProcessedReceiptInsertOutcome> {
+        event::insert_message_receipt_event(
+            &self.pool,
+            community_id,
+            receipt_event,
+            receipt_kind,
+            target_event_id,
+            target_channel_id,
+            participant_pubkey,
+            supersedes_event_id,
+        )
+        .await
+    }
+
+    /// Processed-only compatibility entry point.
     #[allow(clippy::too_many_arguments)]
     pub async fn insert_processed_receipt_event(
         &self,
@@ -1158,10 +1184,10 @@ impl Db {
         participant_pubkey: &[u8],
         supersedes_event_id: Option<&[u8]>,
     ) -> Result<event::ProcessedReceiptInsertOutcome> {
-        event::insert_processed_receipt_event(
-            &self.pool,
+        self.insert_message_receipt_event(
             community_id,
             receipt_event,
+            buzz_core::kind::KIND_MESSAGE_RECEIPT_PROCESSED,
             target_event_id,
             target_channel_id,
             participant_pubkey,

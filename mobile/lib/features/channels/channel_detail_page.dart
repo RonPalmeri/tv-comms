@@ -37,6 +37,7 @@ import 'ephemeral_channel_display.dart';
 import 'manage_channel_sheet.dart';
 import 'members_sheet.dart';
 import 'message_actions.dart';
+import 'message_receipts.dart';
 import 'message_content.dart';
 import 'mentions/mention_candidates_provider.dart';
 import 'read_state/deferred_read_state_update.dart';
@@ -343,9 +344,19 @@ class ChannelDetailPage extends HookConsumerWidget {
                         ),
                       ),
                       data: (events) {
+                        final members =
+                            ref
+                                .read(channelMembersProvider(channel.id))
+                                .asData
+                                ?.value ??
+                            const <ChannelMember>[];
                         final messages = formatTimeline(
                           events,
                           currentPubkey: currentPubkey,
+                          channelId: channel.id,
+                          activeMemberPubkeys: members
+                              .map((member) => member.pubkey.toLowerCase())
+                              .toSet(),
                         );
                         final summaries = ref
                             .read(channelMessagesProvider(channel.id).notifier)

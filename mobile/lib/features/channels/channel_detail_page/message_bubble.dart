@@ -206,12 +206,51 @@ class _MessageBubble extends ConsumerWidget {
                             onToggle: (emoji) =>
                                 toggleReaction(ref, message, emoji),
                           ),
+                        if (message.processedReceipts != null ||
+                            message.renderedReceipts != null)
+                          _MessageReceiptStatus(
+                            processed: message.processedReceipts,
+                            rendered: message.renderedReceipts,
+                          ),
                       ],
                     ),
                   ),
                 ),
               ],
             ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _MessageReceiptStatus extends StatelessWidget {
+  const _MessageReceiptStatus({this.processed, this.rendered});
+
+  final MessageReceiptSummary? processed;
+  final MessageReceiptSummary? rendered;
+
+  String _label(String name, MessageReceiptSummary summary) {
+    final denominator = summary.total == null ? '' : '/${summary.total}';
+    return '$name ${summary.count}$denominator';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.only(top: Grid.quarter),
+      child: Semantics(
+        label: 'Message receipt status. Opted-out participants are unknown.',
+        child: Text(
+          [
+            if (rendered != null) _label('Rendered', rendered!),
+            if (processed != null) _label('Processed', processed!),
+            'opt-outs unknown',
+          ].join(' · '),
+          key: const ValueKey('message-receipt-status'),
+          style: context.textTheme.labelSmall?.copyWith(
+            color: context.colors.onSurfaceVariant,
           ),
         ),
       ),
