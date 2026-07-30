@@ -27,6 +27,7 @@ import {
   KIND_JOB_REQUEST,
   KIND_JOB_RESULT,
   KIND_HUDDLE_STARTED,
+  KIND_MESSAGE_RECEIPT_PROCESSED,
   KIND_DELETION,
   KIND_NIP29_DELETE_EVENT,
   KIND_REACTION,
@@ -129,6 +130,13 @@ function getReactionTargetId(tags: string[][]) {
   }
 
   return null;
+}
+
+function getSingleTagValue(tags: string[][], name: string) {
+  const values = tags
+    .filter((tag) => tag[0] === name && typeof tag[1] === "string")
+    .map((tag) => tag[1]);
+  return values.length === 1 ? values[0] : null;
 }
 
 function formatMessageAuthor(
@@ -265,6 +273,15 @@ export function formatTimelineMessages(
       createdAt: number;
     }
   >();
+  const processedReceiptByTargetAndParticipant = new Map<
+    string,
+    {
+      targetId: string;
+      participantPubkey: string;
+      createdAt: number;
+      id: string;
+    }
+  >();
 
   for (const event of events) {
     if (event.kind !== KIND_REACTION || deletedEventIds.has(event.id)) {
@@ -350,6 +367,50 @@ export function formatTimelineMessages(
 
     current.set(emoji, existing);
     reactionsByEventId.set(targetId, current);
+  }
+
+  for (const event of events) {
+    if (
+      event.kind !== KIND_MESSAGE_RECEIPT_PROCESSED ||
+      deletedEventIds.has(event.id)
+    ) {
+      continue;
+    }
+    const targetId = getSingleTagValue(event.tags, "e")?.toLowerCase();
+    const participantPubkey = getSingleTagValue(event.tags, "p")?.toLowerCase();
+    const receiptChannelId = getSingleTagValue(event.tags, "h");
+    if (
+      targetId?.length !== 64 ||
+      !HEX_RE.test(targetId) ||
+      participantPubkey?.length !== 64 ||
+      !HEX_RE.test(participantPubkey) ||
+      !receiptChannelId ||
+      receiptChannelId !== channel?.id ||
+      deletedEventIds.has(targetId)
+    ) {
+      continue;
+    }
+    const key = `${targetId}:${participantPubkey}`;
+    const previous = processedReceiptByTargetAndParticipant.get(key);
+    if (
+      !previous ||
+      event.created_at > previous.createdAt ||
+      (event.created_at === previous.createdAt && event.id > previous.id)
+    ) {
+      processedReceiptByTargetAndParticipant.set(key, {
+        targetId,
+        participantPubkey,
+        createdAt: event.created_at,
+        id: event.id,
+      });
+    }
+  }
+
+  const processedReceiptsByEventId = new Map<string, string[]>();
+  for (const receipt of processedReceiptByTargetAndParticipant.values()) {
+    const current = processedReceiptsByEventId.get(receipt.targetId) ?? [];
+    current.push(receipt.participantPubkey);
+    processedReceiptsByEventId.set(receipt.targetId, current);
   }
 
   const authorPubkeyByEventId = new Map<string, string>();
@@ -483,6 +544,47 @@ export function formatTimelineMessages(
           )
           .map(({ earliestCreatedAt: _drop, ...pill }) => pill);
       })(),
+      processedReceipts:
+        currentPubkeyLower && authorPubkey.toLowerCase() === currentPubkeyLower
+          ? (() => {
+              const receiptPubkeys = processedReceiptsByEventId.get(event.id);
+              if (!receiptPubkeys || receiptPubkeys.length === 0) {
+                return undefined;
+              }
+              const expectedParticipants = new Set(
+                channel?.participantPubkeys
+                  .map((pubkey) => pubkey.toLowerCase())
+                  .filter((pubkey) => pubkey !== currentPubkeyLower) ?? [],
+              );
+              const users = [...new Set(receiptPubkeys)]
+                .filter(
+                  (pubkey) =>
+                    expectedParticipants.size === 0 ||
+                    expectedParticipants.has(pubkey),
+                )
+                .map((pubkey) => ({
+                  pubkey,
+                  displayName:
+                    profiles?.[pubkey]?.displayName?.trim() ||
+                    profiles?.[pubkey]?.nip05Handle?.trim() ||
+                    truncatePubkey(pubkey),
+                }))
+                .sort(
+                  (a, b) =>
+                    a.displayName.localeCompare(b.displayName) ||
+                    a.pubkey.localeCompare(b.pubkey),
+                );
+              if (users.length === 0) return undefined;
+              return {
+                count: users.length,
+                total:
+                  expectedParticipants.size > 0
+                    ? expectedParticipants.size
+                    : undefined,
+                users,
+              };
+            })()
+          : undefined,
     };
   });
 }
@@ -595,11 +697,17 @@ export function collectMessageMentionPubkeys(
 /** Every pubkey a channel surface needs profiles for: authors (signer +
  *  attributed actor), mentions, and reaction actors, deduplicated. */
 export function collectMessageProfilePubkeys(events: RelayEvent[]) {
+  const processedReceiptParticipants = events
+    .filter((event) => event.kind === KIND_MESSAGE_RECEIPT_PROCESSED)
+    .map((event) => getSingleTagValue(event.tags, "p"))
+    .filter((pubkey): pubkey is string => Boolean(pubkey))
+    .map((pubkey) => pubkey.toLowerCase());
   return [
     ...new Set([
       ...collectMessageAuthorPubkeys(events),
       ...collectMessageMentionPubkeys(events),
       ...collectReactionActorPubkeys(events),
+      ...processedReceiptParticipants,
     ]),
   ];
 }

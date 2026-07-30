@@ -3,6 +3,7 @@ import * as React from "react";
 import {
   depthGuideActionsEqual,
   numberArrayEqual,
+  processedReceiptsEqual,
   reactionsEqual,
   tagsEqual,
 } from "@/features/messages/lib/messageRowEquality";
@@ -10,6 +11,7 @@ import type { TimelineMessage } from "@/features/messages/types";
 import { useKnownAgentPubkeys } from "@/features/agents/useKnownAgentPubkeys";
 import { HuddleAttachment } from "@/features/huddle/components/HuddleAttachment";
 import { MessageReactions } from "@/features/messages/ui/MessageReactions";
+import { MessageProcessedReceipts } from "@/features/messages/ui/MessageProcessedReceipts";
 import { useReactionHandler } from "@/features/messages/ui/useReactionHandler";
 import type { UserProfileLookup } from "@/features/profile/lib/identity";
 import { UserProfilePopover } from "@/features/profile/ui/UserProfilePopover";
@@ -581,6 +583,9 @@ export const MessageRow = React.memo(
             void handleReactionSelect(emoji);
           }}
         />
+        {message.processedReceipts ? (
+          <MessageProcessedReceipts receipts={message.processedReceipts} />
+        ) : null}
         {reactionErrorMessage ? (
           <p className="mt-1.5 text-xs text-destructive">
             {reactionErrorMessage}
@@ -832,6 +837,10 @@ export const MessageRow = React.memo(
     // checks made every row re-render on every streamed event in an open
     // thread (see messageRowEquality.ts).
     reactionsEqual(prev.message.reactions, next.message.reactions) &&
+    processedReceiptsEqual(
+      prev.message.processedReceipts,
+      next.message.processedReceipts,
+    ) &&
     tagsEqual(prev.message.tags, next.message.tags) &&
     prev.message.role === next.message.role &&
     prev.message.personaDisplayName === next.message.personaDisplayName &&
