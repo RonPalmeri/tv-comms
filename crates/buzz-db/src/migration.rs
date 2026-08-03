@@ -906,6 +906,40 @@ mod tests {
             .contains("CREATE INDEX relay_invites_expires_at_idx ON relay_invites (expires_at)"));
         assert!(!relay_invites.contains("_operator_global_tables"));
 
+        // Kind:9045 processed receipts remain append-only events, with one
+        // convergent community-scoped projection per target and participant.
+        assert_eq!(migrations[25].version, 26);
+        let processed_receipts = migrations[25].sql.as_str();
+        assert!(processed_receipts.contains("CREATE TABLE message_receipt_processed"));
+        assert!(processed_receipts
+            .contains("PRIMARY KEY (community_id, target_event_id, participant_pubkey)"));
+        assert!(processed_receipts.contains("idx_message_receipt_processed_source"));
+
+        // Detector obligations are projected by the database in the same
+        // transaction as an explicitly consequential event. Runtime code
+        // cannot directly mutate the projection table.
+        assert_eq!(migrations[26].version, 27);
+        let detector_obligations = migrations[26].sql.as_str();
+        assert!(detector_obligations.contains("CREATE TABLE detector_obligation"));
+        for obligation_type in [
+            "RECIPIENT_PROCESSED_RECEIPT",
+            "SENSOR_HEARTBEAT",
+            "EXPECTED_RUN",
+            "ACTIVATION_CANARY",
+            "EXPECTED_CAUSAL_EFFECT",
+        ] {
+            assert!(
+                detector_obligations.contains(obligation_type),
+                "migration 0027 must register obligation type {obligation_type}"
+            );
+        }
+        assert!(detector_obligations.contains("AFTER INSERT ON events"));
+        assert!(detector_obligations
+            .contains("consequential event requires at least one obligation tag"));
+        assert!(detector_obligations.contains("detector_obligation is trigger-owned"));
+        assert!(detector_obligations.contains("message_receipt_processed_satisfy_obligation"));
+        assert!(!migrations[0].sql.as_str().contains("detector_obligation"));
+
         let desired_schema = include_str!("../../../schema/schema.sql");
         assert!(
             desired_schema.contains("CREATE TABLE join_policy_acceptances"),
@@ -1153,7 +1187,7 @@ mod tests {
         run_migrations(&pool)
             .await
             .expect("retry succeeds after operator repair");
-        assert_eq!(applied_versions(&pool).await.last().copied(), Some(25));
+        assert_eq!(applied_versions(&pool).await.last().copied(), Some(27));
     }
 
     #[tokio::test]
@@ -1218,6 +1252,249 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires Postgres"]
+    async fn detector_obligations_are_atomic_closed_and_receipt_convergent() {
+        let pool = connect_test_pool().await;
+        reset_public_schema(&pool).await;
+        run_migrations(&pool).await.expect("run migrations");
+
+        let community_id = uuid::Uuid::new_v4();
+        sqlx::query("INSERT INTO communities (id, host) VALUES ($1, $2)")
+            .bind(community_id)
+            .bind(format!("obligation-{}.example", community_id.simple()))
+            .execute(&pool)
+            .await
+            .expect("insert community");
+
+        let due_at_unix = (chrono::Utc::now().timestamp() + 600).to_string();
+        let participant_hex = "11".repeat(32);
+        let participant_pubkey = vec![0x11_u8; 32];
+        let target_event_id = vec![0x21_u8; 32];
+        let target_tags = serde_json::json!([
+            ["consequential", "true"],
+            [
+                "obligation",
+                "RECIPIENT_PROCESSED_RECEIPT",
+                "message:customer-reply",
+                due_at_unix,
+                participant_hex
+            ]
+        ]);
+
+        // The obligation row must be visible before the event transaction
+        // commits; rolling the event back would roll the projection back too.
+        let mut tx = pool
+            .begin()
+            .await
+            .expect("begin consequential event transaction");
+        let target_created_at: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
+            "INSERT INTO events \
+             (community_id, id, pubkey, created_at, kind, tags, content, sig, received_at) \
+             VALUES ($1, $2, $3, NOW(), 1, $4, 'consequential', $5, NOW()) \
+             RETURNING created_at",
+        )
+        .bind(community_id)
+        .bind(&target_event_id)
+        .bind(vec![0x31_u8; 32])
+        .bind(&target_tags)
+        .bind(vec![0x41_u8; 64])
+        .fetch_one(&mut *tx)
+        .await
+        .expect("insert consequential event");
+        let projected_in_transaction: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM detector_obligation \
+             WHERE community_id=$1 AND opened_by_event_id=$2",
+        )
+        .bind(community_id)
+        .bind(&target_event_id)
+        .fetch_one(&mut *tx)
+        .await
+        .expect("read obligation before event transaction commit");
+        assert_eq!(projected_in_transaction, 1);
+        tx.commit()
+            .await
+            .expect("commit consequential event transaction");
+
+        let other_event_id = vec![0x22_u8; 32];
+        let other_tags = serde_json::json!([
+            ["consequential", "true"],
+            [
+                "obligation",
+                "SENSOR_HEARTBEAT",
+                "sensor:primary",
+                due_at_unix
+            ],
+            ["obligation", "EXPECTED_RUN", "run:morning", due_at_unix],
+            [
+                "obligation",
+                "ACTIVATION_CANARY",
+                "canary:relay",
+                due_at_unix
+            ],
+            [
+                "obligation",
+                "EXPECTED_CAUSAL_EFFECT",
+                "effect:notification",
+                due_at_unix,
+                "notification:visible",
+                "user:recipient",
+                "event:trigger"
+            ]
+        ]);
+        sqlx::query(
+            "INSERT INTO events \
+             (community_id, id, pubkey, created_at, kind, tags, content, sig, received_at) \
+             VALUES ($1, $2, $3, NOW(), 1, $4, 'four obligations', $5, NOW())",
+        )
+        .bind(community_id)
+        .bind(&other_event_id)
+        .bind(vec![0x32_u8; 32])
+        .bind(&other_tags)
+        .bind(vec![0x42_u8; 64])
+        .execute(&pool)
+        .await
+        .expect("insert event carrying remaining obligation types");
+
+        let obligation_types: Vec<String> = sqlx::query_scalar(
+            "SELECT obligation_type FROM detector_obligation \
+             WHERE community_id=$1 ORDER BY obligation_type",
+        )
+        .bind(community_id)
+        .fetch_all(&pool)
+        .await
+        .expect("read registered obligation types");
+        assert_eq!(
+            obligation_types,
+            [
+                "ACTIVATION_CANARY",
+                "EXPECTED_CAUSAL_EFFECT",
+                "EXPECTED_RUN",
+                "RECIPIENT_PROCESSED_RECEIPT",
+                "SENSOR_HEARTBEAT",
+            ]
+        );
+
+        for (event_id, tags, label) in [
+            (
+                vec![0x23_u8; 32],
+                serde_json::json!([["consequential", "true"]]),
+                "missing obligation",
+            ),
+            (
+                vec![0x24_u8; 32],
+                serde_json::json!([["obligation", "EXPECTED_RUN", "run", due_at_unix]]),
+                "obligation without marker",
+            ),
+            (
+                vec![0x25_u8; 32],
+                serde_json::json!([
+                    ["consequential", "true"],
+                    ["obligation", "UNKNOWN_TYPE", "unknown", due_at_unix]
+                ]),
+                "unknown obligation type",
+            ),
+        ] {
+            let rejected = sqlx::query(
+                "INSERT INTO events \
+                 (community_id, id, pubkey, created_at, kind, tags, content, sig, received_at) \
+                 VALUES ($1, $2, $3, NOW(), 1, $4, $5, $6, NOW())",
+            )
+            .bind(community_id)
+            .bind(&event_id)
+            .bind(vec![0x33_u8; 32])
+            .bind(tags)
+            .bind(label)
+            .bind(vec![0x43_u8; 64])
+            .execute(&pool)
+            .await;
+            assert!(rejected.is_err(), "{label} must reject the source event");
+            let persisted: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM events WHERE community_id=$1 AND id=$2")
+                    .bind(community_id)
+                    .bind(&event_id)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("check rejected source event");
+            assert_eq!(persisted, 0, "{label} must roll back source storage");
+        }
+
+        let direct_insert = sqlx::query(
+            "INSERT INTO detector_obligation \
+             (community_id, obligation_type, subject_ref, opened_by_event_created_at, \
+              opened_by_event_id, opened_at, due_at) \
+             VALUES ($1, 'EXPECTED_RUN', 'direct', $2, $3, NOW(), NOW() + INTERVAL '1 minute')",
+        )
+        .bind(community_id)
+        .bind(target_created_at)
+        .bind(&target_event_id)
+        .execute(&pool)
+        .await;
+        assert!(
+            direct_insert.is_err(),
+            "direct obligation inserts must be rejected"
+        );
+        assert!(
+            sqlx::query("UPDATE detector_obligation SET updated_at=NOW() WHERE community_id=$1")
+                .bind(community_id)
+                .execute(&pool)
+                .await
+                .is_err(),
+            "direct obligation updates must be rejected"
+        );
+        assert!(
+            sqlx::query("DELETE FROM detector_obligation WHERE community_id=$1")
+                .bind(community_id)
+                .execute(&pool)
+                .await
+                .is_err(),
+            "direct obligation deletes must be rejected"
+        );
+
+        let receipt_event_id = vec![0x26_u8; 32];
+        let receipt_created_at: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
+            "INSERT INTO events \
+             (community_id, id, pubkey, created_at, kind, tags, content, sig, received_at) \
+             VALUES ($1, $2, $3, NOW(), 9045, '[]'::jsonb, '', $4, NOW()) \
+             RETURNING created_at",
+        )
+        .bind(community_id)
+        .bind(&receipt_event_id)
+        .bind(&participant_pubkey)
+        .bind(vec![0x44_u8; 64])
+        .fetch_one(&pool)
+        .await
+        .expect("insert processed receipt event");
+        sqlx::query(
+            "INSERT INTO message_receipt_processed \
+             (community_id, target_event_created_at, target_event_id, target_channel_id, \
+              participant_pubkey, author_pubkey, receipt_event_created_at, receipt_event_id) \
+             VALUES ($1, $2, $3, NULL, $4, $5, $6, $7)",
+        )
+        .bind(community_id)
+        .bind(target_created_at)
+        .bind(&target_event_id)
+        .bind(&participant_pubkey)
+        .bind(vec![0x51_u8; 32])
+        .bind(receipt_created_at)
+        .bind(&receipt_event_id)
+        .execute(&pool)
+        .await
+        .expect("project validated processed receipt");
+
+        let receipt_state: (String, Vec<u8>) = sqlx::query_as(
+            "SELECT current_state, satisfied_by_event_id FROM detector_obligation \
+             WHERE community_id=$1 AND target_event_id=$2 \
+               AND obligation_type='RECIPIENT_PROCESSED_RECEIPT'",
+        )
+        .bind(community_id)
+        .bind(&target_event_id)
+        .fetch_one(&pool)
+        .await
+        .expect("read converged receipt obligation");
+        assert_eq!(receipt_state, ("SATISFIED".to_owned(), receipt_event_id));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
     async fn run_migrations_applies_consolidated_initial_schema_on_fresh_database() {
         let pool = connect_test_pool().await;
         reset_public_schema(&pool).await;
@@ -1242,6 +1519,7 @@ mod tests {
             "scheduled_workflow_fires",
             "audit_log",
             "message_receipt_processed",
+            "detector_obligation",
         ] {
             let exists = sqlx::query_scalar::<_, bool>(
                 "SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = 'public' AND table_name = $1)",

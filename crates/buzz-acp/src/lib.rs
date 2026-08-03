@@ -21,8 +21,9 @@ use std::time::Duration;
 use acp::{AcpClient, EnvVar, McpServer};
 use anyhow::Result;
 use buzz_core::kind::{
-    KIND_MEMBER_ADDED_NOTIFICATION, KIND_MEMBER_REMOVED_NOTIFICATION, KIND_STREAM_MESSAGE,
-    KIND_STREAM_REMINDER, KIND_WORKFLOW_APPROVAL_REQUESTED,
+    KIND_MEMBER_ADDED_NOTIFICATION, KIND_MEMBER_REMOVED_NOTIFICATION,
+    KIND_MESSAGE_RECEIPT_PROCESSED, KIND_STREAM_MESSAGE, KIND_STREAM_REMINDER,
+    KIND_WORKFLOW_APPROVAL_REQUESTED,
 };
 use buzz_core::observer::{
     decrypt_observer_payload, encrypt_observer_payload, OBSERVER_FRAME_TELEMETRY,
@@ -3051,6 +3052,217 @@ fn spawn_failure_notice(
     }
 }
 
+/// Publish one participant-authenticated processed receipt for every event
+/// actually presented to a successful agent turn.
+///
+/// The relay remains the authority on target existence, channel membership,
+/// signer/participant identity, and idempotency. Failed, cancelled, timed-out,
+/// removed-channel, and heartbeat turns never call this function.
+fn build_processed_receipts(rest: &relay::RestClient, batch: &FlushBatch) -> Vec<nostr::Event> {
+    let participant = rest.keys.public_key().to_hex();
+    let channel = batch.channel_id.to_string();
+    batch
+        .cancelled_events
+        .iter()
+        .chain(batch.events.iter())
+        .filter(|batch_event| {
+            batch_event.event.kind.as_u16() as u32 != KIND_MESSAGE_RECEIPT_PROCESSED
+        })
+        .filter_map(|batch_event| {
+            let target = batch_event.event.id.to_hex();
+            let tags = [
+                nostr::Tag::parse(["e", target.as_str()]),
+                nostr::Tag::parse(["p", participant.as_str()]),
+                nostr::Tag::parse(["h", channel.as_str()]),
+            ]
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| {
+                tracing::error!(%target, "failed to build processed receipt tags: {error}");
+            })
+            .ok()?;
+            nostr::EventBuilder::new(
+                nostr::Kind::Custom(KIND_MESSAGE_RECEIPT_PROCESSED as u16),
+                "",
+            )
+            .tags(tags)
+            // Kind 9045's participant is commonly its signer. nostr's builder
+            // removes self-referential `p` tags unless this is explicit, while
+            // the relay contract requires exactly one participant tag.
+            .allow_self_tagging()
+            .sign_with_keys(&rest.keys)
+            .map_err(|error| {
+                tracing::error!(%target, "failed to sign processed receipt: {error}");
+            })
+            .ok()
+        })
+        .collect()
+}
+
+fn spawn_processed_receipts(rest_client: Option<&relay::RestClient>, batch: &FlushBatch) {
+    let Some(rest) = rest_client else {
+        return;
+    };
+
+    let receipts = build_processed_receipts(rest, batch);
+    if receipts.is_empty() {
+        return;
+    }
+
+    let rest = rest.clone();
+    tokio::spawn(async move {
+        for receipt in receipts {
+            let target = receipt
+                .tags
+                .iter()
+                .find_map(|tag| {
+                    let parts = tag.as_slice();
+                    (parts.first().is_some_and(|part| part.as_str() == "e"))
+                        .then(|| parts.get(1).map(ToString::to_string))
+                        .flatten()
+                })
+                .unwrap_or_else(|| "<missing>".to_string());
+            if let Err(error) = rest.submit_event(&receipt).await {
+                tracing::error!(
+                    %target,
+                    receipt_id = %receipt.id,
+                    "failed to publish processed receipt after bounded retries: {error}"
+                );
+            }
+        }
+    });
+}
+
+fn should_emit_processed_receipts(
+    outcome: &PromptOutcome,
+    batch: &FlushBatch,
+    removed_channels: &HashSet<Uuid>,
+) -> bool {
+    matches!(outcome, PromptOutcome::Ok(_)) && !removed_channels.contains(&batch.channel_id)
+}
+
+#[cfg(test)]
+mod processed_receipt_emitter_tests {
+    use super::*;
+    use std::time::Instant;
+
+    fn batch_event(kind: u16, content: &str) -> queue::BatchEvent {
+        queue::BatchEvent {
+            event: nostr::EventBuilder::new(nostr::Kind::Custom(kind), content)
+                .sign_with_keys(&nostr::Keys::generate())
+                .expect("sign source event"),
+            prompt_tag: "test".to_string(),
+            received_at: Instant::now(),
+        }
+    }
+
+    fn test_rest(keys: nostr::Keys) -> relay::RestClient {
+        relay::RestClient {
+            http: reqwest::Client::new(),
+            base_url: "http://127.0.0.1:1".to_string(),
+            keys,
+            auth_tag_json: None,
+        }
+    }
+
+    #[test]
+    fn builds_exact_receipts_for_every_event_presented_to_the_agent() {
+        let keys = nostr::Keys::generate();
+        let participant = keys.public_key().to_hex();
+        let channel_id = Uuid::new_v4();
+        let current = batch_event(KIND_STREAM_MESSAGE as u16, "current");
+        let cancelled = batch_event(KIND_STREAM_MESSAGE as u16, "cancelled");
+        let expected_targets = [cancelled.event.id.to_hex(), current.event.id.to_hex()];
+        let batch = FlushBatch {
+            channel_id,
+            events: vec![current],
+            cancelled_events: vec![cancelled],
+            cancel_reason: Some(CancelReason::Steer),
+        };
+
+        let receipts = build_processed_receipts(&test_rest(keys), &batch);
+
+        assert_eq!(receipts.len(), 2);
+        for (receipt, expected_target) in receipts.iter().zip(expected_targets) {
+            assert_eq!(
+                receipt.kind,
+                nostr::Kind::Custom(KIND_MESSAGE_RECEIPT_PROCESSED as u16)
+            );
+            assert_eq!(receipt.pubkey.to_hex(), participant);
+            assert!(receipt.verify().is_ok());
+            let tags = receipt
+                .tags
+                .iter()
+                .map(|tag| {
+                    tag.as_slice()
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                tags,
+                vec![
+                    vec!["e".to_string(), expected_target],
+                    vec!["p".to_string(), participant.clone()],
+                    vec!["h".to_string(), channel_id.to_string()],
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn receipt_events_never_recursively_mint_processed_receipts() {
+        let batch = FlushBatch {
+            channel_id: Uuid::new_v4(),
+            events: vec![batch_event(KIND_MESSAGE_RECEIPT_PROCESSED as u16, "")],
+            cancelled_events: Vec::new(),
+            cancel_reason: None,
+        };
+
+        assert!(build_processed_receipts(&test_rest(nostr::Keys::generate()), &batch).is_empty());
+    }
+
+    #[test]
+    fn emission_requires_success_and_a_live_channel() {
+        let batch = FlushBatch {
+            channel_id: Uuid::new_v4(),
+            events: vec![batch_event(KIND_STREAM_MESSAGE as u16, "message")],
+            cancelled_events: Vec::new(),
+            cancel_reason: None,
+        };
+        let mut removed_channels = HashSet::new();
+
+        assert!(should_emit_processed_receipts(
+            &PromptOutcome::Ok(acp::StopReason::EndTurn),
+            &batch,
+            &removed_channels,
+        ));
+        assert!(!should_emit_processed_receipts(
+            &PromptOutcome::AgentExited,
+            &batch,
+            &removed_channels,
+        ));
+        assert!(!should_emit_processed_receipts(
+            &PromptOutcome::Cancelled,
+            &batch,
+            &removed_channels,
+        ));
+        assert!(!should_emit_processed_receipts(
+            &PromptOutcome::CancelDrainTimeout(Duration::from_secs(5)),
+            &batch,
+            &removed_channels,
+        ));
+
+        removed_channels.insert(batch.channel_id);
+        assert!(!should_emit_processed_receipts(
+            &PromptOutcome::Ok(acp::StopReason::EndTurn),
+            &batch,
+            &removed_channels,
+        ));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_prompt_result(
     pool: &mut AgentPool,
@@ -3086,9 +3298,15 @@ fn handle_prompt_result(
     // every retry starts at attempt 1 — defeating exponential backoff and
     // dead-letter protection.
     if let Some(batch) = result.batch.take() {
+        if should_emit_processed_receipts(&result.outcome, &batch, removed_channels) {
+            spawn_processed_receipts(rest_client, &batch);
+        }
+
         // Don't requeue batches for channels the agent was removed from —
         // those events are stale and should be silently dropped.
-        if !removed_channels.contains(&batch.channel_id) {
+        if matches!(result.outcome, PromptOutcome::Ok(_)) {
+            // Successful batches are complete and must never enter a retry path.
+        } else if !removed_channels.contains(&batch.channel_id) {
             if matches!(
                 result.outcome,
                 PromptOutcome::Cancelled | PromptOutcome::CancelDrainTimeout(_)

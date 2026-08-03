@@ -224,7 +224,8 @@ pub struct PromptResult {
     /// Identifies the completed turn for observer terminal events.
     pub turn_id: String,
     pub outcome: PromptOutcome,
-    /// Present on failure in Queue mode, for requeue.
+    /// Present on success so the harness can emit processed receipts, or on
+    /// failure in Queue mode so the batch can be requeued.
     pub batch: Option<FlushBatch>,
 }
 
@@ -2067,7 +2068,7 @@ pub async fn run_prompt_task(
                             agent,
                             source,
                             PromptOutcome::Ok(StopReason::EndTurn),
-                            None, // turn succeeded — batch was processed, no requeue
+                            batch,
                         );
                         return;
                     }
@@ -2130,7 +2131,7 @@ pub async fn run_prompt_task(
                 agent,
                 source,
                 PromptOutcome::Ok(stop_reason),
-                None,
+                batch,
             );
         }
         Err(AcpError::AgentExited) => {
